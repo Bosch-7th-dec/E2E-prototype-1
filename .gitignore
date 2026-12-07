@@ -1,0 +1,30 @@
+# Allow-list: only the LogPulse parser/detector code, trained models and the small state they need.
+/*
+!/.gitignore
+!/logpulse/
+!/models/
+!/docs/
+!/requirements-logpulse.txt
+!/plan.md
+
+# small preprocessed artefacts the saved models depend on (Drain3 state + template catalogue)
+!/Dataset/
+/Dataset/*
+!/Dataset/preprocessed/
+/Dataset/preprocessed/*
+!/Dataset/preprocessed/BGL/
+!/Dataset/preprocessed/HDFS/
+/Dataset/preprocessed/BGL/*
+/Dataset/preprocessed/HDFS/*
+!/Dataset/preprocessed/BGL/drain3_BGL.bin
+!/Dataset/preprocessed/BGL/templates.csv
+!/Dataset/preprocessed/BGL/meta.json
+!/Dataset/preprocessed/HDFS/drain3_HDFS.bin
+!/Dataset/preprocessed/HDFS/templates.csv
+!/Dataset/preprocessed/HDFS/meta.json
+
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm

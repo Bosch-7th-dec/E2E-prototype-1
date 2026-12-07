@@ -1,0 +1,20 @@
+{
+ "dataset": "BGL",
+ "source_file": "BGL.zip",
+ "format": "BGL",
+ "grouping": "time",
+ "window": "5min",
+ "lines": 4713493,
+ "unparsed_lines": 34470,
+ "templates": 1128,
+ "rows_in_event_matrix": 14494,
+ "labelled": true,
+ "anomalous_rows": 1054,
+ "anomalous_lines": 348460,
+ "time_span": [
+  "2005-06-03 15:42:50.363779",
+  "2006-01-04 08:00:05.233639"
+ ],
+ "max_lines": null,
+ "seconds": 126.4
+}

@@ -1,0 +1,10 @@
+drain3
+pandas
+numpy
+scikit-learn
+xgboost
+pyarrow
+joblib
+python-dateutil
+psutil
+pywin32; sys_platform == "win32"

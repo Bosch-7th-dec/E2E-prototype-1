@@ -1,0 +1,20 @@
+{
+ "dataset": "HDFS",
+ "source_file": "HDFS_v1.zip",
+ "format": "HDFS",
+ "grouping": "session",
+ "window": "session id",
+ "lines": 11175629,
+ "unparsed_lines": 0,
+ "templates": 45,
+ "rows_in_event_matrix": 575061,
+ "labelled": true,
+ "anomalous_rows": 16838,
+ "anomalous_lines": 288250,
+ "time_span": [
+  "2008-11-09 20:35:18",
+  "2008-11-11 11:16:28"
+ ],
+ "max_lines": null,
+ "seconds": 329.6
+}
