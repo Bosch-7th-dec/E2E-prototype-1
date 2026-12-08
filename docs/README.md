@@ -80,10 +80,10 @@ Bake-off (`eval.advisor_bench`, top 4 BGL + 4 HDFS incidents, no cache):
 
 | Model | Explained by the LLM (rest: template) | Statements kept by the evidence check | Median latency (RTX 3070 Ti) |
 |---|---|---|---|
-| llama3.2:3b | 7 / 8 | 67% | 21 s |
-| qwen2.5:3b (default) | comparison in progress | | |
+| llama3.2:3b | 8 / 8 | 76% (26 / 34) | 19 s |
+| qwen2.5:3b | 4 / 8 | 53% (20 / 38) | 31 s* |
 
-All dropped statements so far lacked a citation; no invented host or number got through the check. The repeated demo questions come from the answer cache, so they're instant.
+\*Qwen's run shared the GPU with a test run, so its latency is inflated; the quality columns are not affected. Every dropped statement lacked a valid citation (Qwen also returned one invalid JSON). No invented host or number got through the check. Pick the model with `OLLAMA_MODEL` or `--llm-model`. The repeated demo questions come from the answer cache, so they're instant.
 
 ## Quick start
 
