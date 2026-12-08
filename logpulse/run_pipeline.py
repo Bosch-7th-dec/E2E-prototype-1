@@ -1,4 +1,4 @@
-"""Given a log -> Parser agent (Drain3) -> Detector agent -> Correlator agent -> report.
+"""Given a log -> Parser (Drain3) -> Detector -> Correlator -> Predictor agents -> report.
 
     python -m logpulse.run_pipeline --input Dataset/BGL.zip --max-lines 1000000
     python -m logpulse.run_pipeline --input Dataset/HDFS_v1.zip --mode session --max-lines 2000000
@@ -19,13 +19,14 @@ import pandas as pd
 from .agents.correlator_agent import CorrelatorAgent, graph_summary
 from .agents.detector_agent import DetectorAgent
 from .agents.parser_agent import ParserAgent
+from .agents.predictor_agent import PredictorAgent
 from .eval.metrics import lead_and_false_alarms, score_table
 from .loaders import iter_events
 
 
 def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window="5min", train_frac=0.4,
         clean_train=False, year=None, verbose=True, model=None, skip_lines=0, state_dir="state/run",
-        correlate=True):
+        correlate=True, predictor=None, predict=True):
     t0 = time.time()
     stats = {}
     it = iter_events(input_path, fmt, source, None, year, stats=stats)
@@ -33,12 +34,14 @@ def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window
     t1 = time.time()
     state = {"events": events}
     parser = ParserAgent()
-    if model:  # start from the Drain3 state the model was trained with, so template ids match
-        import joblib
-        model = joblib.load(model) if isinstance(model, str) else model
-        src = events[0]["source"] if events else model["dataset"]
+    import joblib
+    model = joblib.load(model) if isinstance(model, str) else model
+    predictor = joblib.load(predictor) if isinstance(predictor, str) else predictor
+    bundle = model or predictor
+    if bundle:  # start from the Drain3 state the model was trained with, so template ids match
+        src = events[0]["source"] if events else bundle["dataset"]
         os.makedirs(state_dir, exist_ok=True)
-        shutil.copy(os.path.join(model["drain3_state_dir"], f"drain3_{model['dataset']}.bin"),
+        shutil.copy(os.path.join(bundle["drain3_state_dir"], f"drain3_{bundle['dataset']}.bin"),
                     os.path.join(state_dir, f"drain3_{src}.bin"))  # working copy: training state stays untouched
         parser = ParserAgent(state_dir=state_dir)
     state = parser.run(state)
@@ -50,8 +53,12 @@ def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window
     if correlate:
         state = CorrelatorAgent().run(state)
     t4 = time.time()
+    if predict:
+        state = PredictorAgent(model=predictor).run(state)
+    t5 = time.time()
     state["timing"] = {"load_s": round(t1 - t0, 1), "parse_s": round(t2 - t1, 1), "detect_s": round(t3 - t2, 1),
-                       "correlate_s": round(t4 - t3, 1), "lines_per_s": round(len(events) / max(t4 - t0, 1e-9))}
+                       "correlate_s": round(t4 - t3, 1), "predict_s": round(t5 - t4, 1),
+                       "lines_per_s": round(len(events) / max(t5 - t0, 1e-9))}
     if verbose:
         report(state)
     return state
@@ -61,6 +68,16 @@ def report(state, n_incidents=8):
     ev, cat, w, inc = state["events"], state["templates"], state["windows"], state["incidents"]
     print(f"\n=== LogPulse  format={state['format']}  lines={len(ev):,}  templates={len(cat)}  "
           f"windows={len(w):,}  timing={state['timing']}")
+    r = state.get("risk")
+    if r:
+        eta = f", failure expected in ~{r['eta_min']:.0f} min" if r.get("eta_min") else ""
+        p = f"{r['prob']:.0%}" if r.get("prob") is not None else "-"
+        print(f"\nRISK NOW [{r['level']}] p={p} of a failure within {r.get('horizon_min', 0):.0f} min{eta}  "
+              f"(at {r.get('at', '-')}, {r['kind']}; {r.get('warnings', 0)} warning minutes in this log)")
+        if r.get("drivers"):
+            print(f"  driven by: {'; '.join(r['drivers'])}")
+        for e in r.get("path", []):
+            print(f"  may follow: {e['from'][:50]} -> {e['to'][:50]} ({e['label']}, {e['lift']}x)")
     print("\nTop patterns (Parser agent):")
     for c in sorted(cat.values(), key=lambda c: -c["count"])[:8]:
         print(f"  {c['count']:9,d}  [{c['tag']:7}] {c['worst_level']:5}  {c['template'][:90]}")
@@ -76,6 +93,12 @@ def report(state, n_incidents=8):
         print(f"    why: {i['reason']['text']}")
         if i.get("causal"):
             print(f"    cause: {i['causal']['text'][:240]}")
+        pr = i.get("prediction")
+        if pr and pr.get("warned"):
+            print(f"    predicted: {pr['lead_min']:.0f} min ahead (p={pr['prob']:.0%}"
+                  + (", confident" if pr.get("confident") else "") + f"), driven by {'; '.join(pr.get('drivers', []))}")
+        elif pr:
+            print("    predicted: no (sudden onset)" if "note" not in pr else f"    predicted: {pr['note']}")
         for e in i["reason"]["evidence"][:3]:
             print(f"    > {e['line'][:140]}")
     G = state.get("causal_graph")
@@ -121,9 +144,10 @@ def main():
     ap.add_argument("--json", help="write templates + incidents to this file")
     ap.add_argument("--model", help="trained detector bundle (models/<DATASET>_detector.joblib) -> supervised mode")
     ap.add_argument("--skip-lines", type=int, default=0, help="start after this many lines (e.g. score unseen data)")
+    ap.add_argument("--predictor", help="trained Predictor bundle (models/<DATASET>_predictor.joblib)")
     a = ap.parse_args()
     state = run(a.input, a.format, a.source, a.max_lines, a.mode, a.window, a.train_frac, a.clean_train, a.year,
-                model=a.model, skip_lines=a.skip_lines)
+                model=a.model, skip_lines=a.skip_lines, predictor=a.predictor)
     if a.json:
         to_json(state, a.json)
         print(f"\nwrote {a.json}")
