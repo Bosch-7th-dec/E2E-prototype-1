@@ -24,6 +24,7 @@ from .agents.predictor_agent import PredictorAgent
 from .agents.recommender_agent import RecommenderAgent
 from .eval.metrics import lead_and_false_alarms, score_table
 from .loaders import iter_events
+from .rca import ascii_tree
 
 
 def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window="5min", train_frac=0.4,
@@ -101,7 +102,11 @@ def report(state, n_incidents=8):
         print(f"\n  [{i['severity']}] {i['start']} -> {i['end']}  signals={','.join(i['signals'])}  "
               f"first={i['first_signal']['signal'] if i['first_signal'] else '-'}")
         print(f"    why: {i['reason']['text']}")
-        if i.get("causal"):
+        if i.get("rca") and i["rca"].get("nodes"):
+            print("    root-cause tree (* = most likely chain):")
+            for line in ascii_tree(i["rca"], width=120):
+                print("      " + line)
+        elif i.get("causal"):
             print(f"    cause: {i['causal']['text'][:240]}")
         for c in i.get("actions", [])[:2]:
             rp = c.get("rpn")

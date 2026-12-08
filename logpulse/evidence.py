@@ -12,20 +12,9 @@ import re
 import pandas as pd
 
 from .agents.correlator_agent import rack_of
+from .rca import pretty  # noqa: F401  (re-exported)
 
-ROLE_ORDER = {"root": 0, "path": 1, "precursor": 2, "invariant": 3, "symptom": 4}
-_PRETTY = [(re.compile(r"\.{4,}"), " "),  # BGL pads messages with dots: drop the padding first
-           (re.compile(r"<\*>"), "..."), (re.compile(r"<NUM>"), "N"), (re.compile(r"<HEX>"), "0x..."),
-           (re.compile(r"<IP>"), "IP"), (re.compile(r"<BLK>"), "blk"), (re.compile(r"<PATH>"), "path"),
-           (re.compile(r"(?:\.\.\.\s*){2,}"), "... ")]
-
-
-def pretty(template):
-    """Drain3 template -> readable text ("data <*> plb <*>" -> "data ... plb ...")."""
-    s = template or ""
-    for rx, rep in _PRETTY:
-        s = rx.sub(rep, s)
-    return re.sub(r"\s+", " ", s).strip()
+ROLE_ORDER = {"root": 0, "path": 1, "precursor": 2, "invariant": 3, "symptom": 4, "alt": 5}
 
 
 def _ts(events, row):
@@ -33,7 +22,7 @@ def _ts(events, row):
     return pd.Timestamp(t) if t is not None else None
 
 
-def build_pack(inc, events, max_lines=12):
+def build_pack(inc, events, max_lines=14):
     cand = []  # (role, row)
     causal = inc.get("causal") or {}
     for step in causal.get("path") or []:
@@ -46,6 +35,11 @@ def build_pack(inc, events, max_lines=12):
         else:
             role = "path"
         cand.append((role, int(step["row"])))
+    rca = inc.get("rca") or {}
+    for n in rca.get("nodes", []):  # root-cause tree: best branch as root/path, other branches as alternatives
+        if n.get("row") is not None:
+            role = ("root" if "share" in n else "path") if n.get("best") else "alt"
+            cand.append((role, int(n["row"])))
     for e in (inc.get("reason") or {}).get("evidence", []):
         cand.append(("symptom", int(e["row"])))
     pre = (inc.get("prediction") or {}).get("precursor_rows") or []
@@ -63,6 +57,10 @@ def build_pack(inc, events, max_lines=12):
         pack.append({"id": f"E{k}", "row": r, "ts": str(e.get("ts")), "host": e.get("host", ""),
                      "role": best[r], "line": e.get("raw") or e.get("content", "")})
     inc["evidence_pack"] = pack
+    by_row = {p["row"]: p["id"] for p in pack}
+    for n in rca.get("nodes", []):
+        if n.get("row") is not None and n["row"] in by_row:
+            n["evidence_id"] = by_row[n["row"]]
     return pack
 
 
@@ -131,6 +129,10 @@ def facts(inc, state=None):
         "cause_confidence": ("none (detector reason only)" if causal.get("fallback") or not causal
                              else "hypothesis" if causal.get("text", "").startswith("hypothesis") else "likely"),
         "cause_evidence": ids_for(pack, roles={"root", "path", "invariant"}),
+        "cause_share": causal.get("root_share"),
+        "alternative_causes": [{"cause": n["label"][:80], "share": n["share"],
+                                "evidence": [n["evidence_id"]] if n.get("evidence_id") else []}
+                               for n in (inc.get("rca") or {}).get("nodes", []) if "share" in n and not n.get("best")],
         "predicted_ahead": bool(pred.get("warned")),
         "lead_min": pred.get("lead_min") if pred.get("warned") else 0.0,
         "warning_prob": pred.get("prob"),

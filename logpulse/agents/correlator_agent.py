@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 
 from .base import Agent
+from ..rca import layout, pretty
 from .detector_agent import ERROR_LEVELS, RISKY_TAGS, WARN_PLUS, events_frame, major_level
 
 RACK_RX = re.compile(r"^(R\d+-M\d)")
@@ -61,11 +62,12 @@ class CorrelatorAgent(Agent):
 
     def __init__(self, window="30s", max_lag=4, lookback="30min", n_templates=30, n_racks=10,
                  min_lift=2.0, min_support=3, likely_support=5, alpha=5.0, burst_margin=1.2, order_min=0.7,
-                 max_depth=4, max_incidents=300):
+                 max_depth=3, max_incidents=300, branch=3, max_nodes=12, max_roots=4, max_symptoms=2):
         self.window, self.max_lag, self.lookback = pd.Timedelta(window), max_lag, pd.Timedelta(lookback)
         self.n_templates, self.n_racks = n_templates, n_racks
         self.min_lift, self.min_support, self.alpha = min_lift, min_support, alpha
         self.likely_support = likely_support
+        self.branch, self.max_nodes, self.max_roots, self.max_symptoms = branch, max_nodes, max_roots, max_symptoms
         self.burst_margin, self.order_min, self.max_depth = burst_margin, order_min, max_depth
         self.max_incidents = max_incidents
 
@@ -252,8 +254,13 @@ class CorrelatorAgent(Agent):
         return None
 
     def backtrack(self, inc, G, per_node, catalogue, events):
-        """Walk back from the incident's anomalous patterns. Each hop must fit its edge's timing: the predecessor's
-        last line before the node it explains lies within lag + 2 windows of it (priors: within max_lag windows)."""
+        """Multi-hypothesis root-cause tree, walking back from the incident's anomalous patterns.
+
+        Each node expands into up to `branch` predecessors that fit their edge's timing (the predecessor's last line
+        before the node lies within lag + 2 windows; tag priors within max_lag windows), to `max_depth`, at most
+        `max_nodes` nodes. Leaves are the root candidates; a leaf's score is the sum over its chain of
+        log1p(lift) x weight (likely 1, hypothesis 0.5, prior 0.2) and its share = score / sum of kept leaves.
+        inc["rca"] is the tree; the returned dict (inc["causal"]) is the best leaf's chain, as before."""
         start, end = pd.Timestamp(inc["start"]), pd.Timestamp(inc["end"])
         lo = start - self.lookback
         pats = (inc.get("reason") or {}).get("patterns", [])
@@ -261,61 +268,147 @@ class CorrelatorAgent(Agent):
         targets += [f"rack:{rack_of(p.get('host', ''))}" for p in pats if f"rack:{rack_of(p.get('host', ''))}" in G]
         targets = list(dict.fromkeys(targets))
         slack = 2 * self.window
+        tree = []  # {id, node, when, parent, edge, depth}
 
-        best = None
+        def add(node, when, parent, edge, depth):
+            tree.append({"id": f"n{len(tree)}", "node": node, "when": when, "parent": parent, "edge": edge,
+                         "depth": depth})
+            return tree[-1]
+
+        def chain(t):  # node keys from t up to its symptom
+            out, by = [], {x["id"]: x for x in tree}
+            while t is not None:
+                out.append(t["node"])
+                t = by.get(t["parent"])
+            return out
+
+        n_sym = 0
         for t in targets:
+            if n_sym >= self.max_symptoms or len(tree) >= self.max_nodes:
+                break
+            if any(x["node"] == t for x in tree):  # already explained inside an earlier symptom's tree
+                continue
             at = self.first_in(per_node, t, start - self.window, end) or self.first_in(per_node, t, lo, end)
             if at is None:
                 continue
-            path, links, when = [t], [], {t: at}
-            cur = t
-            for _ in range(self.max_depth):
-                tc = when[cur][0]
+            n_sym += 1
+            frontier = [add(t, at, None, None, 0)]
+            while frontier:
+                cur = frontier.pop(0)
+                if cur["depth"] >= self.max_depth:
+                    continue
+                tc, ancestors = cur["when"][0], set(chain(cur))
                 cands = []
-                for p in G.predecessors(cur):
-                    d = G.edges[p, cur]
-                    f = None if p in path else self.last_in(per_node, p, max(lo, tc - pd.Timedelta(seconds=d["lag_s"]) - slack), tc)
-                    if f is None or f[1] == when[cur][1]:
+                for p in G.predecessors(cur["node"]):
+                    if p in ancestors:
+                        continue
+                    d = G.edges[p, cur["node"]]
+                    f = self.last_in(per_node, p, max(lo, tc - pd.Timedelta(seconds=d["lag_s"]) - slack), tc)
+                    if f is None or f[1] == cur["when"][1]:
                         continue
                     cands.append((d["lift"] * np.log1p(d["support"]) * (1.0 if d["label"] == "likely cause" else 0.5),
                                   p, dict(d), f))
-                if not cands and cur == t:  # no data edge: a tag prior among nodes active just before
-                    ct = G.nodes[cur].get("tag")
+                if not cands and cur["depth"] == 0:  # no data edge: a tag prior among nodes active just before
+                    ct = G.nodes[cur["node"]].get("tag")
                     for p in G.nodes:
-                        if p in path or (G.nodes[p].get("tag"), ct) not in TAG_PRIORS:
+                        if p in ancestors or (G.nodes[p].get("tag"), ct) not in TAG_PRIORS:
                             continue
                         f = self.last_in(per_node, p, max(lo, tc - self.max_lag * self.window), tc)
-                        if f is not None and f[1] != when[cur][1]:
+                        if f is not None and f[1] != cur["when"][1]:
                             cands.append((0.1, p, {"lag_s": (tc - f[0]).total_seconds(), "lift": None, "support": 0,
                                                    "label": "hypothesis", "prior": True}, f))
-                if not cands:
-                    break
-                _, p, d, f = max(cands, key=lambda c: c[0])
-                d["gap_s"] = round((tc - f[0]).total_seconds(), 1)
-                links.append({"src": p, "dst": cur, **d})
-                path.append(p)
-                when[p] = f
-                cur = p
-            score = sum(np.log1p(l["lift"] or 1.0) for l in links)
-            if best is None or score > best[0]:
-                best = (score, path[::-1], links[::-1], when)
+                cands.sort(key=lambda c: -c[0])
+                for _, p, d, f in cands[: self.branch]:
+                    if len(tree) >= self.max_nodes:
+                        break
+                    d["gap_s"] = round((tc - f[0]).total_seconds(), 1)
+                    frontier.append(add(p, f, cur["id"], d, cur["depth"] + 1))
 
-        if best is None or len(best[1]) == 1:  # nothing earlier explains it: the Detector's reason stands
-            sym = best[1][0] if best else (targets[0] if targets else None)
+        by_id = {x["id"]: x for x in tree}
+        has_kid = {x["parent"] for x in tree if x["parent"] is not None}
+        weight = lambda d: 0.2 if d.get("prior") else 1.0 if d["label"] == "likely cause" else 0.5  # noqa: E731
+
+        def score(x):
+            s = 0.0
+            while x["parent"] is not None:
+                s += np.log1p(x["edge"]["lift"] or 1.0) * weight(x["edge"])
+                x = by_id[x["parent"]]
+            return s
+        # one root candidate per pattern: branches reaching the same root add up (kept: its strongest branch)
+        agg = {}
+        for x in tree:
+            if x["id"] in has_kid or x["depth"] == 0:
+                continue
+            s_ = score(x)
+            a = agg.setdefault(x["node"], [0.0, x, -1.0])
+            a[0] += s_
+            if s_ > a[2]:
+                a[1], a[2] = x, s_
+        leaves = sorted([(tot, x) for tot, x, _ in agg.values()], key=lambda v: -v[0])[: self.max_roots]
+        if not leaves:  # nothing earlier explains it: the Detector's reason stands
+            sym = tree[0]["node"] if tree else (targets[0] if targets else None)
             root_p = pats[0] if pats else {}
-            return {"root": sym, "root_label": (G.nodes[sym]["label"] if sym in G else root_p.get("template", "")),
-                    "root_tag": (G.nodes[sym]["tag"] if sym in G else root_p.get("tag", "")),
-                    "symptom": sym, "path": self.path_steps(best[1], G, best[3], events) if best else [],
-                    "edges": [], "fallback": True,
-                    "text": ("no earlier signal explains it; " + ("NEW pattern: " if root_p.get("new") else "")
-                             + (inc.get("reason") or {}).get("text", ""))[:300]}
-        _, path, links, when = best
+            label = G.nodes[sym]["label"] if sym in G else root_p.get("template", "")
+            note = ("no earlier signal explains it; " + ("NEW pattern: " if root_p.get("new") else "")
+                    + (inc.get("reason") or {}).get("text", ""))[:300]
+            inc["rca"] = self.tree_out([tree[0]] if tree else [], {}, set(), G, events, catalogue, fallback=True, note=note)
+            when = {sym: tree[0]["when"]} if tree else {}
+            return {"root": sym, "root_label": label,
+                    "root_tag": G.nodes[sym]["tag"] if sym in G else root_p.get("tag", ""),
+                    "symptom": sym, "path": self.path_steps([sym], G, when, events) if tree else [],
+                    "edges": [], "fallback": True, "text": note}
+        total = sum(s for s, _ in leaves) or 1.0
+        shares = {x["id"]: (s / total if total else 1 / len(leaves)) for s, x in leaves}
+        keep = set()
+        for _, x in leaves:  # the kept leaves and everything on their chains
+            while x is not None:
+                keep.add(x["id"])
+                x = by_id.get(x["parent"])
+        best_leaf = leaves[0][1]
+        best_ids, x = [], best_leaf
+        while x is not None:
+            best_ids.append(x["id"])
+            x = by_id.get(x["parent"])
+        inc["rca"] = self.tree_out([x for x in tree if x["id"] in keep], shares, set(best_ids), G, events, catalogue)
+
+        chain_nodes = [by_id[i] for i in best_ids]  # leaf ... symptom
+        path = [x["node"] for x in chain_nodes]
+        when = {x["node"]: x["when"] for x in chain_nodes}
+        links = [{"src": x["node"], "dst": by_id[x["parent"]]["node"], **x["edge"]} for x in chain_nodes[:-1]]
         steps = self.path_steps(path, G, when, events)
         hops = [f'{s["label"][:60]}' + (f' [{s["at"]}]' if s.get("at") else "") for s in steps]
         weak = any(l["label"] != "likely cause" for l in links)
         return {"root": path[0], "root_label": G.nodes[path[0]]["label"], "root_tag": G.nodes[path[0]]["tag"],
                 "symptom": path[-1], "path": steps, "edges": links, "fallback": False,
+                "root_share": round(shares[best_leaf["id"]], 3), "alternatives": len(leaves) - 1,
                 "text": ("hypothesis: " if weak else "likely root cause: ") + " -> ".join(hops)}
+
+    def tree_out(self, nodes, shares, best, G, events, catalogue, fallback=False, note=""):
+        """JSON-friendly tree with layout (col/row)."""
+        out_nodes, out_edges = [], []
+        for x in nodes:
+            meta = G.nodes[x["node"]] if x["node"] in G else {}
+            row = x["when"][1] if x.get("when") else None
+            out_nodes.append({
+                "id": x["id"], "node": x["node"], "label": pretty(meta.get("label", str(x["node"]))),
+                "kind": meta.get("kind", "template"), "tag": meta.get("tag", "app"), "level": meta.get("level"),
+                "host": events[row].get("host", "") if row is not None else "",
+                "at": str(x["when"][0]) if x.get("when") else None, "row": row,
+                "line": events[row].get("raw") if row is not None else None,
+                "depth": x["depth"], "parent": x["parent"], "best": x["id"] in best or fallback,
+                **({"share": round(float(shares[x["id"]]), 3)} if x["id"] in shares else {})})
+            if x["parent"] is not None:
+                d = x["edge"]
+                out_edges.append({"src": x["id"], "dst": x["parent"],
+                                  "lag_s": None if d.get("lag_s") is None else float(d["lag_s"]),
+                                  "gap_s": d.get("gap_s"), "lift": None if d.get("lift") is None else float(d["lift"]),
+                                  "support": int(d.get("support") or 0), "label": d.get("label"),
+                                  "prior": bool(d.get("prior")), "best": x["id"] in best and x["parent"] in best})
+        rca = {"nodes": out_nodes, "edges": out_edges, "fallback": fallback, "note": note,
+               "roots": sorted([{"id": n["id"], "share": n["share"], "label": n["label"]} for n in out_nodes
+                                if "share" in n], key=lambda r: -r["share"])}
+        layout(rca)
+        return rca
 
     def path_steps(self, path, G, when, events):
         out = []
@@ -362,7 +455,7 @@ class CorrelatorAgent(Agent):
             bad_txt = seq["template_id"].map(lambda t: bool(FAULT_RX.search(catalogue.get(t, {}).get("template", ""))))
             warn = seq[seq["level"].isin(WARN_PLUS).to_numpy() | bad_txt.to_numpy()]
             inv = (inc.get("reason") or {}).get("invariants", [])
-            short = None
+            short, seen_n, expect = None, 0, 0
             if inv:  # the lifecycle step with the biggest shortfall vs what its partner step implies
                 gaps = []
                 for v in inv:
@@ -389,7 +482,77 @@ class CorrelatorAgent(Agent):
                              "root_tag": catalogue.get(root, {}).get("tag", "app"),
                              "symptom": short or root, "path": steps, "edges": [],
                              "fallback": not len(warn) and not short, "text": f"session {sid}: {why}"}
+            tree = self.session_tree(seq, warn, short, seen_n if short else 0, expect if short else 0, catalogue, events)
+            if tree:
+                inc["rca"] = tree
         return G
+
+    def session_tree(self, seq, warn, short, seen_n, expect, catalogue, events):
+        """HDFS-style tree: fault line -> later lifecycle steps -> the missing step (dashed), plus other fault lines
+        as alternative roots. Shares: first fault line 1.0, later ones 0.5 each, normalised."""
+        tpl = lambda t: pretty(catalogue.get(t, {}).get("template", str(t)))  # noqa: E731
+        nodes, edges = [], []
+
+        def node(key, label, kind, row, ts, depth, parent, gap=None, elabel="lifecycle"):
+            nid = f"n{len(nodes)}"
+            nodes.append({"id": nid, "node": key, "label": label, "kind": kind,
+                          "tag": catalogue.get(key, {}).get("tag", "app"), "level": None,
+                          "host": events[row].get("host", "") if row is not None else "",
+                          "at": None if ts is None else str(ts), "row": row,
+                          "line": events[row].get("raw") if row is not None else None,
+                          "depth": depth, "parent": parent, "best": False})
+            if parent is not None:
+                edges.append({"src": nid, "dst": parent, "lag_s": None, "gap_s": gap, "lift": None, "support": 0,
+                              "label": elabel, "prior": False, "best": False})
+            return nid
+        steps = list(zip(seq["template_id"], seq["ts"], seq["row"]))
+        faults = list(zip(warn["template_id"], warn["ts"], warn["row"]))
+        if short:
+            sym = node(f"missing:{short}", f"{tpl(short)}: seen {seen_n}x, expected {expect:g}x", "missing",
+                       None, None, 0, None)
+        elif faults:
+            t, ts, r = faults[-1]
+            sym, faults = node(t, tpl(t), "template", int(r), ts, 0, None), faults[:-1]
+        else:
+            return None
+        first = faults[0] if faults else None
+        shares, note = {}, ""
+        if first is None and short and steps:  # no error line at all: say where the lifecycle stopped
+            t, ts, r = steps[-1]
+            nid = node(t, f"stopped after: {tpl(t)}", "template", int(r), ts, 1, sym, None, "then missing")
+            shares[nid] = 1.0
+            nodes[0]["best"] = nodes[1]["best"] = True
+            edges[-1]["best"] = True
+            note = "no error line in this session; the lifecycle stopped after this step"
+        chain = []
+        if first is not None:
+            k = next(i for i, s in enumerate(steps) if s[0] == first[0])
+            chain = steps[k: k + 4][::-1]  # nearest to the symptom first
+            parent, prev_ts, ids = sym, None, []
+            for depth, (t, ts, r) in enumerate(chain, 1):
+                gap = None if prev_ts is None else round((prev_ts - ts).total_seconds(), 1)
+                parent = node(t, tpl(t), "template", int(r), ts, depth, parent, gap,
+                              "then missing" if depth == 1 and short else "lifecycle")
+                ids.append(parent)
+                prev_ts = ts
+            shares[parent] = 1.0
+            for n in [sym] + ids:
+                next(x for x in nodes if x["id"] == n)["best"] = True
+            for e in edges:
+                e["best"] = e["src"] in ids
+        on_chain = {c[0] for c in chain}
+        for t, ts, r in faults[1:3]:  # other fault lines not already on the chain: alternative roots
+            if t not in on_chain:
+                shares[node(t, tpl(t), "template", int(r), ts, 1, sym, None, "hypothesis")] = 0.5
+        tot = sum(shares.values()) or 1.0
+        for x in nodes:
+            if x["id"] in shares:
+                x["share"] = round(shares[x["id"]] / tot, 3)
+        rca = {"nodes": nodes, "edges": edges, "fallback": not shares, "note": note,
+               "roots": sorted([{"id": x["id"], "share": x["share"], "label": x["label"]} for x in nodes
+                                if "share" in x], key=lambda r: -r["share"])}
+        layout(rca)
+        return rca
 
     # ---------- main ----------
     def run(self, state):

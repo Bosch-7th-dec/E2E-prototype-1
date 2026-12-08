@@ -213,6 +213,7 @@ class RecommenderAgent(Agent):
                     if l2:  # repeat offender: the disruptive fix goes first (still needs approval)
                         c["steps"] = l2 + [st_ for st_ in c["steps"] if st_["tier"] != "L2"]
             inc["actions"] = cards
+            self.cards_on_tree(inc, cards)
             for c in cards:
                 f = fleet[c["playbook_id"]]
                 f["title"] = c["title"]
@@ -227,6 +228,22 @@ class RecommenderAgent(Agent):
         state["incident_ranking"] = [i["id"] for i in sorted(work, key=lambda i: -i["rpn"]["rpn"])]
         state["preventive_actions"] = self.preventive(state, risk, tidx, events)
         return state
+
+    def cards_on_tree(self, inc, cards):
+        """Each root candidate of the root-cause tree gets the playbook card that fixes it ('fix here')."""
+        by_pb = {c["playbook_id"]: c for c in cards}
+        hosts, racks = hosts_and_racks(inc, inc.get("evidence_pack", []))
+        nodes = (inc.get("rca") or {}).get("nodes", [])
+        symptoms = [(2.0, "symptom", n["label"]) for n in nodes if n.get("depth") == 0]
+        for n in nodes:
+            if "share" not in n:
+                continue
+            picks = self.match([(3.0, "root candidate", n["label"]), (1.0, "evidence line", n.get("line") or "")]
+                               + symptoms, [n.get("tag")], inc.get("source"))
+            sc, e, why = picks[0]
+            n["card"] = {"playbook_id": e["id"], "title": e["title"], "confidence": self.confidence(sc),
+                         "card_id": by_pb[e["id"]]["card_id"] if e["id"] in by_pb else None,
+                         "first_step": fill(e["steps"][0]["text"], [n["host"]] if n.get("host") else hosts, racks)}
 
     def repeat_history(self, incidents):
         """incident id -> earlier incidents (previous 24 h) with the same root cause on a shared rack/host."""

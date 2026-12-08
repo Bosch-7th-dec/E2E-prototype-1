@@ -44,7 +44,7 @@
   {
    "id": "bgl_machine_check",
    "datasets": ["BGL"],
-   "match": "machine check|program interrupt|data store interrupt|instruction storage interrupt|exception syndrome|i-fetch|alignment exception",
+   "match": "machine check|program interrupt|data store interrupt|data storage interrupt|instruction storage interrupt|exception syndrome|i-fetch|alignment exception",
    "title": "CPU machine-check / program interrupts",
    "problem": "The processor raised machine-check or program interrupts; the node is likely to stop running its job.",
    "steps": [
