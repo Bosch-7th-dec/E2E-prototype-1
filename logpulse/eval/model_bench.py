@@ -9,6 +9,7 @@ a big gap = overfitting.
 
 Models
   iforest      unsupervised   Isolation Forest on log pattern counts (labels unused for fitting)
+  rare/inv     unsupervised   rare pattern (template in < q of train rows) [+ count-invariant violation]
   pca          semi-sup.      PCA fitted on normal train rows; score = residual (SPE)   [classic log baseline]
   xgboost      supervised     gradient boosting on pattern counts, learns from labelled past failures
   sequence     semi-sup.      HDFS only: next-pattern model (DeepLog-style n-gram, top-g) on normal sessions
@@ -134,6 +135,62 @@ def hybrid(m, y, s_xgb, tr, va, te, name, levels=("ERROR", "FATAL"), ks=(1, 3, 1
             "test_f1": test["f1"], "fit_s": None}
 
 
+LEVEL_SETS = {"any": None, "WARN+": ("WARN", "ERROR", "FATAL"), "ERR+": ("ERROR", "FATAL"), "FATAL": ("FATAL",)}
+
+
+def mine_invariants(E, tr, conf=0.97, min_df=0.01, ratios=((1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (2, 3), (3, 2))):
+    """Same rule as DetectorAgent.mine_invariants: ka*c_a == kb*c_b in >= conf of train rows where a or b occurs."""
+    C = E[tr]
+    dfreq = (C > 0).mean(0)
+    active = np.where(dfreq >= min_df)[0]
+    active = active[np.argsort(-dfreq[active])][:60]
+    inv = []
+    for x, a in enumerate(active):
+        for b in active[x + 1:]:
+            A, B = C[:, a], C[:, b]
+            sup = (A > 0) | (B > 0)
+            if sup.mean() < 0.05:
+                continue
+            for ka, kb in ratios:
+                if (ka * A[sup] == kb * B[sup]).mean() >= conf:
+                    inv.append((a, b, ka, kb))
+                    break
+    return inv
+
+
+def unsupervised_rules(m, y, tr, va, te, name):
+    """Rare pattern (template in < q of train rows, at chosen levels) [+ invariant violation]. Labels are never used
+    to fit; q, level set and the invariant switch are chosen on validation, test is scored once."""
+    from ..features import templates_from_csv
+    tpl = templates_from_csv(os.path.join(PRE, name, "templates.csv"))
+    ecols = [c for c in m.columns if c.startswith("E")]
+    E = m[ecols].to_numpy()
+    lvl = np.array([tpl["level"].get(int(c[1:]), "INFO") for c in ecols])
+    dfreq = (E[tr] > 0).mean(0)
+    inv = mine_invariants(E, tr)
+    V = np.zeros(len(y), bool)
+    for a, b, ka, kb in inv:
+        V |= ka * E[:, a] != kb * E[:, b]
+    rows = []
+    for use_inv in ((False, True) if inv else (False,)):
+        best = None
+        for q in (0.005, 0.01, 0.02):
+            for lname, lv in LEVEL_SETS.items():
+                keep = np.ones(len(ecols), bool) if lv is None else np.isin(lvl, lv)
+                flag = ((E > 0) & (dfreq < q) & keep).any(1) | (V if use_inv else False)
+                f = prf(y[va], flag[va])["f1"]
+                if best is None or f > best[0]:
+                    best = (f, q, lname, flag)
+        _, q, lname, flag = best
+        test = prf(y[te], flag[te])
+        rows.append({"model": f"{'invariants + ' if use_inv else ''}rare pattern (unsup.; q={q}, {lname}; val-chosen)",
+                     "train_f1": prf(y[tr], flag[tr])["f1"], "val_f1": prf(y[va], flag[va])["f1"],
+                     "test_precision": test["precision"], "test_recall": test["recall"], "test_f1": test["f1"],
+                     "fit_s": None})
+    print(f"{len(inv)} count invariants mined from train rows")
+    return rows
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default="HDFS", choices=["HDFS", "BGL", "OpenStack"])
@@ -144,6 +201,7 @@ def main():
           f"val {y[va].mean():.1%}, test {y[te].mean():.1%}  (time-ordered 60/20/20 split)\n")
     rows = []
     t = time.time(); s = m_iforest(X, y, tr); rows.append(evaluate("iforest (unsupervised)", s, y, tr, va, te, round(time.time() - t, 1)))
+    rows += unsupervised_rules(m, y, tr, va, te, a.dataset)
     t = time.time(); s = m_pca(X, y, tr); rows.append(evaluate("pca (normal-only train)", s, y, tr, va, te, round(time.time() - t, 1)))
     t = time.time(); s, model = m_xgboost(X, y, tr, va); rows.append(evaluate("xgboost (supervised)", s, y, tr, va, te, round(time.time() - t, 1)))
     rows.append(hybrid(m, y, s_xgb := s, tr, va, te, a.dataset))

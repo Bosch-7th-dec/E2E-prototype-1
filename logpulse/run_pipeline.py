@@ -59,7 +59,8 @@ def report(state, n_incidents=8):
     for c in sorted(cat.values(), key=lambda c: -c["count"])[:8]:
         print(f"  {c['count']:9,d}  [{c['tag']:7}] {c['worst_level']:5}  {c['template'][:90]}")
     test = w[~w["is_train"]]
-    print(f"\nDetector: {int((test['n_signals'] > 0).sum()):,} flagged test windows of {len(test):,}; "
+    flag = test["alert"].astype(bool) if "alert" in test else test["n_signals"] > 0
+    print(f"\nDetector: {int(flag.sum()):,} alerted test windows of {len(test):,}; "
           f"{len(inc)} incidents  (HIGH {sum(i['severity'] == 'HIGH' for i in inc)}, "
           f"MEDIUM {sum(i['severity'] == 'MEDIUM' for i in inc)}, LOW {sum(i['severity'] == 'LOW' for i in inc)})")
     order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}

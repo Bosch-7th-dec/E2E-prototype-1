@@ -1,13 +1,19 @@
 """Detector agent: windows of parsed events -> anomalies with a reason.
 
-Three signals per window:
-  1. Isolation Forest on the pattern mix (template counts, TF-IDF weighted + volume/error stats)
-  2. Error-rate trend: error count jumps above its EWMA baseline AND is rising (early warning)
-  3. New-pattern rule: a template never seen during training appears, at WARN+ or with a risky tag
+Unsupervised mode (no labels). A window is ALERTED when one of the two decision signals fires:
+  1. Rare pattern: a template that appeared in < rare_q (1%) of the training windows shows up
+     (time mode: only top-severity templates, FATAL or else ERROR/FATAL; session mode: any level)
+  2. Invariant violation (session mode): template counts that are tied together in >= 97% of training
+     sessions (e.g. "Received block" == "addStoredBlock") disagree -> an incomplete lifecycle
+Corroborating signals raise severity and ranking but do not alert on their own:
+  3. Isolation Forest on the pattern mix (template counts, TF-IDF weighted + volume/error stats)
+  4. Error-rate trend: error count jumps above its EWMA baseline AND is rising (early warning)
 
-Severity = how many signals agree (1 LOW, 2 MEDIUM, 3 HIGH). Consecutive flagged windows are
+Severity = how many signals agree (1 LOW, 2 MEDIUM, 3+ HIGH). Consecutive alerted windows are
 merged into incidents, and each incident carries a rule-based reason + evidence lines.
 """
+from itertools import combinations
+
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
@@ -19,6 +25,13 @@ ERROR_LEVELS = ("ERROR", "FATAL")
 WARN_PLUS = ("WARN", "ERROR", "FATAL")
 RISKY_TAGS = {"memory", "disk", "power", "thermal", "kernel"}
 SEVERITY = {1: "LOW", 2: "MEDIUM", 3: "HIGH"}
+INV_RATIOS = ((1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (2, 3), (3, 2))
+
+
+def major_level(cat):
+    """Level most of a template's lines have (falls back to its worst level)."""
+    lv = cat.get("levels")
+    return lv.most_common(1)[0][0] if lv else cat.get("worst_level", "INFO")
 
 
 def events_frame(events):
@@ -53,9 +66,22 @@ class DetectorAgent(Agent):
     def __init__(self, mode="time", window="5min", top_k=50, train_frac=0.4, if_pct=97.0,
                  trend_z=3.0, trend_n=5, ewm_span=30, min_err=3, merge_gap=2,
                  clean_train=False, features="share", n_estimators=200, max_evidence=5, random_state=42,
-                 model=None):
+                 model=None, rare_q=0.01, rare_levels="auto", inv_conf=0.97, inv_min_df=0.01, due_pct=95, rare_q_warn="auto"):
         """model: path to (or loaded) bundle from `python -m logpulse.train`. With a model the Detector runs in
-        supervised mode: signals = trained model + never-seen ERROR/FATAL pattern rule + error trend."""
+        supervised mode: signals = trained model + never-seen ERROR/FATAL pattern rule + error trend.
+
+        rare_q: a template is rare if it appears in fewer than this share of the training windows.
+        rare_levels: levels a rare template must have to alert; "auto" = any level in session mode, and in time
+        mode FATAL when the log has FATAL templates, else ERROR/FATAL (validation on BGL chose FATAL over ERROR+).
+        inv_conf / inv_min_df: invariant must hold in this share of training sessions, between templates present
+        in at least inv_min_df of them (session mode).
+        rare_q_warn: looser rarity cut-off for WARN/ERROR/FATAL templates (None = same as rare_q). "auto" = 0.05 in
+        session mode (chosen on full-HDFS validation: F1 0.62 -> 0.85, flat for 0.02-0.1), rare_q in time mode
+        (BGL validation got worse with any looser value).
+        due_pct: an invariant is checked on a session only once it is older than this percentile of the time its
+        templates take to appear (0 = always check)."""
+        self.rare_q, self.rare_levels, self.inv_conf, self.inv_min_df = rare_q, rare_levels, inv_conf, inv_min_df
+        self.due_pct, self.rare_q_warn = due_pct, rare_q_warn
         self.bundle = None
         if model is not None:
             import joblib
@@ -137,12 +163,90 @@ class DetectorAgent(Agent):
         hits = new[risky].groupby("win")["template_id"].unique().apply(list)
         return pd.Series(w.index.isin(hits.index), index=w.index), hits
 
+    def rare_patterns(self, df, w, counts, train_period, train_idx, catalogue):
+        """Templates present in < rare_q of the training windows (never-seen ones included), found after the
+        training period. Failures show up as rare patterns; frequent ones are the system's normal vocabulary."""
+        levels = self.rare_levels
+        if levels == "auto":  # session: any level; time: the top severity this log has (FATAL, else ERROR/FATAL)
+            has_fatal = any(major_level(catalogue.get(t, {})) == "FATAL" for t in counts.columns)
+            levels = None if self.mode == "session" else ("FATAL",) if has_fatal else ERROR_LEVELS
+        doc_freq = (counts.loc[train_idx] > 0).mean() if len(train_idx) else pd.Series(0.0, index=counts.columns)
+        q_warn = self.rare_q_warn
+        if q_warn == "auto":
+            q_warn = 0.05 if self.mode == "session" else None
+        q_warn = self.rare_q if q_warn is None else q_warn
+        rare = []
+        for t in counts.columns:
+            lv = major_level(catalogue.get(t, {}))
+            if levels is not None and lv not in levels:
+                continue
+            if doc_freq.get(t, 0.0) < (q_warn if lv in WARN_PLUS else self.rare_q):
+                rare.append(t)
+        cand = df[~df["win"].isin(train_period) & df["template_id"].isin(rare)]
+        hits = cand.groupby("win")["template_id"].unique().apply(list)
+        return pd.Series(w.index.isin(hits.index), index=w.index), hits
+
+    def mine_invariants(self, counts, train_idx):
+        """Pairwise count invariants ka*count(a) == kb*count(b) that hold in >= inv_conf of the training sessions
+        where a or b occurs (labels unused: the few failures in training cannot break a 97% rule)."""
+        C = counts.loc[train_idx].to_numpy()
+        if len(C) < 20:
+            return []
+        dfreq = (C > 0).mean(axis=0)
+        active = np.where(dfreq >= self.inv_min_df)[0]
+        active = active[np.argsort(-dfreq[active])][:60]  # cap the pair search on chatty logs
+        inv = []
+        for a, b in combinations(active, 2):
+            A, B = C[:, a], C[:, b]
+            sup = (A > 0) | (B > 0)
+            if sup.mean() < 0.05:
+                continue
+            for ka, kb in INV_RATIOS:
+                if (ka * A[sup] == kb * B[sup]).mean() >= self.inv_conf:
+                    inv.append((counts.columns[a], counts.columns[b], ka, kb))
+                    break
+        return inv
+
+    def due_times(self, df, w, train_idx):
+        """Seconds after a session starts by which each template has usually appeared (p95 over training sessions).
+        Write-phase events are due within seconds; a block's deletion can come hours later."""
+        d = df[df["win"].isin(set(train_idx))]
+        first = d.groupby(["win", "template_id"], sort=False)["ts"].min()
+        start = w["start"].reindex(first.index.get_level_values(0)).to_numpy()
+        off = pd.Series((first.to_numpy() - start) / np.timedelta64(1, "s"), index=first.index.get_level_values(1))
+        return off.groupby(level=0).quantile(self.due_pct / 100)
+
+    def invariants(self, counts, w, train_period, train_idx, df=None):
+        """Sessions after training that break at least one mined invariant. Returns (flag, violations, invariants).
+
+        An invariant is only checked once the session is old enough for both of its templates to be due (relative to
+        the newest event in the log): a block written an hour before the log ends has not been deleted YET, which
+        is not a broken "written == deleted" rule."""
+        inv = self.mine_invariants(counts, train_idx)
+        after = ~w.index.isin(train_period)
+        if not inv:
+            return pd.Series(False, index=w.index), {}, inv
+        V = np.column_stack([ka * counts[a].to_numpy() != kb * counts[b].to_numpy() for a, b, ka, kb in inv])
+        V &= after[:, None]
+        if df is not None and self.due_pct:
+            due = self.due_times(df, w, train_idx)
+            age = ((w["end"].max() - w["start"]) / np.timedelta64(1, "s")).to_numpy()
+            for k, (a, b, _, _) in enumerate(inv):
+                V[:, k] &= age >= max(due.get(a, 0.0), due.get(b, 0.0))
+        flag = V.any(axis=1)
+        viol = {}
+        for r in np.where(flag)[0]:
+            win = w.index[r]
+            viol[win] = [(a, b, ka, kb, int(counts.at[win, a]), int(counts.at[win, b]))
+                         for k, (a, b, ka, kb) in enumerate(inv) if V[r, k]]
+        return pd.Series(flag, index=w.index), viol, inv
+
     # ---------- explanation ----------
     def baseline(self, counts, train_idx):
         tc = counts.loc[train_idx]
         return tc.mean(), tc.std(ddof=0)
 
-    def explain(self, win, df_win, counts_row, mu, sd, catalogue, events, new_hits, row):
+    def explain(self, win, df_win, counts_row, mu, sd, catalogue, events, new_hits, row, violations=None):
         nz = counts_row[counts_row > 0]
         m = mu.reindex(nz.index, fill_value=0.0)
         s = sd.reindex(nz.index, fill_value=0.0)
@@ -174,9 +278,16 @@ class DetectorAgent(Agent):
             how = "NEW pattern" if p["new"] else f'{p["ratio"]}x baseline' if p["ratio"] else f'{p["count"]} lines'
             where = f' on {p["host"]}' if p["host"] else ""
             parts.append(f'"{p["template"][:80]}" ({p["tag"]}) {how}{where}')
+        broken = (violations or {}).get(win, [])
+        for a, b, ka, kb, ca, cb in broken[:2]:
+            ta = catalogue.get(a, {}).get("template", a)[:50]
+            tb = catalogue.get(b, {}).get("template", b)[:50]
+            parts.insert(0, f'broken invariant: "{ta}" x{ca} vs "{tb}" x{cb} (normally {kb}:{ka})')
         if row.get("trend_flag"):
             parts.append(f'error count rising (z={row["trend_z"]:.1f}, {int(row["n_err"])} errors in window)')
-        if not patterns:  # nothing rose: the anomaly is a drop or a silence (e.g. a service stopped logging)
+        if broken and not evidence:
+            evidence = [int(r) for r in df_win["row"].to_numpy()[: self.max_evidence]]
+        if not patterns and not broken:  # nothing rose: the anomaly is a drop or a silence (e.g. a service stopped logging)
             expected = float(mu.sum())
             parts.append(f'volume {int(row["n_lines"])} lines vs ~{expected:.0f} usual')
             missing = mu[(counts_row.reindex(mu.index, fill_value=0) == 0) & (mu >= 1)].sort_values(ascending=False)
@@ -189,8 +300,8 @@ class DetectorAgent(Agent):
                 "evidence": [{"row": r, "line": events[r]["raw"]} for r in evidence]}
 
     # ---------- incidents ----------
-    def incidents(self, w):
-        flagged = w[w["n_signals"] > 0]
+    def incidents(self, w, flag):
+        flagged = w[flag.loc[w.index]]
         if flagged.empty:
             return []
         if self.mode == "session":
@@ -273,23 +384,35 @@ class DetectorAgent(Agent):
             w["trend_z"], w["trend_slope"], w["trend_flag"] = self.error_trend(w)
         else:
             w["trend_z"], w["trend_slope"], w["trend_flag"] = 0.0, 0.0, False
-        X = None
+        X, violations = None, {}
         if self.bundle is not None:  # supervised: the model was trained offline, every window is scored
             w["is_train"] = False
             w["model_prob"], w["model_flag"], w["new_flag"], new_hits, X = self.supervised(df, w, counts, catalogue)
             w["if_score"], w["if_flag"] = w["model_prob"], False
             sig_cols = ["model_flag", "trend_flag", "new_flag"]
             w["rank_score"] = w[sig_cols].sum(axis=1) + w["model_prob"]
+            w["alert"] = w["model_flag"] | w["new_flag"]
+            w["n_signals"] = w[sig_cols].sum(axis=1)
+            inc_flag = w["n_signals"] > 0  # unchanged: trend-only windows still open (early-warning) incidents
         else:
+            train_period = set(w.index[:n_train])
             w["is_train"] = w.index.isin(w.index[:n_train])
             w["if_score"], w["if_flag"] = self.isolation_forest(counts, w, train_idx)
-            w["new_flag"], new_hits = self.new_patterns(df, w, set(w.index[:n_train]), set(train_idx), catalogue)
-            sig_cols = ["if_flag", "trend_flag", "new_flag"]
-            w["rank_score"] = w[sig_cols].sum(axis=1) + w["if_score"].clip(lower=0) / 10
-        w["n_signals"] = w[sig_cols].sum(axis=1)
-        w["severity"] = [severity([s for s, c in SIGNALS if c in w and w.at[i, c]]) for i in w.index]
+            w["new_only"], _ = self.new_patterns(df, w, train_period, set(train_idx), catalogue)  # baseline only
+            w["rare_flag"], new_hits = self.rare_patterns(df, w, counts, train_period, train_idx, catalogue)
+            if self.mode == "session":
+                w["inv_flag"], violations, self.invariants_ = self.invariants(counts, w, train_period, train_idx, df)
+            else:
+                w["inv_flag"] = False
+            w["alert"] = w["rare_flag"] | w["inv_flag"]
+            sig_cols = ["rare_flag", "inv_flag", "if_flag", "trend_flag"]
+            w["n_signals"] = w[sig_cols].sum(axis=1)
+            w["rank_score"] = 2 * w["alert"] + w["n_signals"] + w["if_score"].clip(lower=0) / 10
+            inc_flag = w["alert"]
+        w["severity"] = [severity([s for s, c in SIGNALS if c in w and w.at[i, c]]) if inc_flag.at[i] else ""
+                         for i in w.index]
 
-        incidents = self.incidents(w[~w["is_train"]])
+        incidents = self.incidents(w[~w["is_train"]], inc_flag)
         mu, sd = self.baseline(counts, train_idx)
         by_win = df.groupby("win")
         # explain the strongest incidents only (session mode can flag thousands of sessions)
@@ -301,7 +424,7 @@ class DetectorAgent(Agent):
                 continue
             win = inc["peak_window"]
             inc["reason"] = self.explain(win, by_win.get_group(win), counts.loc[win], mu, sd, catalogue, events,
-                                         new_hits, w.loc[win])
+                                         new_hits, w.loc[win], violations)
             if X is not None and w.at[win, "model_flag"]:
                 drivers = self.model_reason(X[w.index.get_loc(win)], catalogue, inc["source"])
                 inc["reason"]["model_drivers"] = drivers
@@ -324,11 +447,12 @@ class DetectorAgent(Agent):
         return state
 
 
-SIGNALS = [("trend", "trend_flag"), ("model", "model_flag"), ("iforest", "if_flag"), ("new_pattern", "new_flag")]
+SIGNALS = [("trend", "trend_flag"), ("model", "model_flag"), ("rare_pattern", "rare_flag"),
+           ("invariant", "inv_flag"), ("iforest", "if_flag"), ("new_pattern", "new_flag")]
 
 
 def severity(sigs):
-    """Trained model: alone MEDIUM, confirmed by another signal HIGH. Otherwise 1 LOW, 2 MEDIUM, 3 HIGH."""
+    """Trained model: alone MEDIUM, confirmed by another signal HIGH. Otherwise 1 LOW, 2 MEDIUM, 3+ HIGH."""
     n = len(sigs)
     if "model" in sigs:
         return "HIGH" if n >= 2 else "MEDIUM"

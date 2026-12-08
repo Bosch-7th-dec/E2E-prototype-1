@@ -22,14 +22,17 @@ def baseline_flags(w, pct=99.0):
     thr = np.percentile(train["n_err"], pct)
     return {
         "baseline: error-count > p99": w["n_err"] > max(thr, 0),
-        "baseline: new-pattern only": w["new_flag"],
+        "baseline: new-pattern only": w["new_only"] if "new_only" in w else w["new_flag"],
     }
 
 
 def score_table(w):
     test = w[~w["is_train"]]
     y = test["label"].to_numpy() > 0
-    rows = {
+    rows = {}
+    if "alert" in test:
+        rows["LogPulse (alert)"] = test["alert"].astype(bool)
+    rows |= {
         "LogPulse (any signal)": test["n_signals"] > 0,
         "LogPulse (>=2 signals)": test["n_signals"] >= 2,
     }
@@ -37,6 +40,9 @@ def score_table(w):
         rows["LogPulse (model OR new-pattern)"] = test["model_flag"] | test["new_flag"]
         rows["  trained model only"] = test["model_flag"]
     else:
+        rows["  rare pattern only"] = test["rare_flag"]
+        if test["inv_flag"].any():
+            rows["  invariant violation only"] = test["inv_flag"]
         rows["  Isolation Forest only"] = test["if_flag"]
     rows["  error trend only"] = test["trend_flag"]
     for name, flag in baseline_flags(w).items():
