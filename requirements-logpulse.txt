@@ -12,3 +12,9 @@ networkx
 ollama
 pydantic>=2
 python-dotenv
+fastapi
+uvicorn
+python-multipart
+httpx  # FastAPI TestClient (tests)
+pytest
+# optional: torch  (HDFS LSTM in logpulse/seq_model.py only)

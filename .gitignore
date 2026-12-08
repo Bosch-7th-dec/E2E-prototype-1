@@ -1,4 +1,4 @@
-# Allow-list: only the LogPulse parser/detector code, trained models and the small state they need.
+# Allow-list: only the LogPulse pipeline code, tests, demo log, trained models and the small state they need.
 /*
 !/.gitignore
 !/logpulse/
@@ -6,6 +6,8 @@
 !/docs/
 !/requirements-logpulse.txt
 !/plan.md
+!/tests/
+!/demo_logs/
 
 # small preprocessed artefacts the saved models depend on (Drain3 state + template catalogue)
 !/Dataset/
@@ -28,3 +30,6 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+.pytest_cache/
+.playwright-mcp/
+state/
