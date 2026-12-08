@@ -1,0 +1,267 @@
+{
+ "_doc": "LogPulse remediation playbook. Matched top-down on the incident's root cause, causal path, symptom templates, then tags. Tiers: L0 observe/collect (safe), L1 reversible fix, L2 disruptive (needs approval). Nothing is executed automatically. Placeholders: {host} {hosts} {rack} {racks}.",
+ "entries": [
+  {
+   "id": "bgl_plb_bus",
+   "datasets": ["BGL"],
+   "match": "plb|processor local bus|bus error",
+   "title": "Processor bus (PLB) errors on a compute node",
+   "problem": "The node's processor local bus reports read/write errors; these usually precede cache-parity errors and a node crash.",
+   "steps": [
+    {"text": "Pull the RAS event history for {host} and its node card for the last 24 h (count PLB, parity and machine-check events).", "tier": "L0"},
+    {"text": "Stop scheduling new jobs on {host}: mark the node (or its node card) as drained in the job scheduler.", "tier": "L1"},
+    {"text": "Run the hardware diagnostics for the node card in {rack} once running jobs have finished.", "tier": "L1"},
+    {"text": "If PLB errors repeat after diagnostics, replace the node card (service action on {rack}).", "tier": "L2"}
+   ],
+   "benefit": "Prevents jobs from crashing on a node whose bus is failing.",
+   "risk": "Draining reduces capacity of {rack} until the card is checked.",
+   "reversibility": "Drain is reversible (undrain); card replacement is not.",
+   "skill": "HPC system administrator",
+   "safer_alternative": "Keep the node in service but exclude it from new long-running jobs and watch for repeat PLB errors.",
+   "verify": "No new PLB/parity events from {host} for 24 h after the action.",
+   "applies_to": "both"
+  },
+  {
+   "id": "bgl_memory_parity",
+   "datasets": ["BGL"],
+   "match": "parity|\\becc\\b|\\bddr\\b|edram|l3 .*error|cache.*error|memory manager",
+   "title": "Memory / cache parity errors (ECC, DDR, L3 EDRAM)",
+   "problem": "Correctable memory or cache errors are rising; a burst of them is a classic precursor of an uncorrectable error and node failure.",
+   "steps": [
+    {"text": "Count correctable errors per node on {hosts} over the last 24 h and compare with the fleet baseline.", "tier": "L0"},
+    {"text": "Drain the nodes whose error count keeps rising so no new jobs land on them.", "tier": "L1"},
+    {"text": "Run memory diagnostics on the drained nodes in {racks}.", "tier": "L1"},
+    {"text": "Replace the DIMM / node card that fails diagnostics.", "tier": "L2"}
+   ],
+   "benefit": "Moves work off memory that is degrading before it produces uncorrectable errors.",
+   "risk": "Temporary loss of capacity on the drained nodes.",
+   "reversibility": "Drain and diagnostics are reversible; hardware replacement is not.",
+   "skill": "HPC system administrator",
+   "safer_alternative": "Raise the alert threshold for these nodes and checkpoint long jobs more often until diagnostics can run.",
+   "verify": "Correctable-error rate on the affected nodes back to baseline for 24 h.",
+   "applies_to": "both"
+  },
+  {
+   "id": "bgl_machine_check",
+   "datasets": ["BGL"],
+   "match": "machine check|program interrupt|data store interrupt|instruction storage interrupt|exception syndrome|i-fetch|alignment exception",
+   "title": "CPU machine-check / program interrupts",
+   "problem": "The processor raised machine-check or program interrupts; the node is likely to stop running its job.",
+   "steps": [
+    {"text": "Collect the interrupt registers and the job id running on {host} at the time of the event.", "tier": "L0"},
+    {"text": "Check whether the same job failed on other nodes (software bug) or only on {host} (hardware).", "tier": "L0"},
+    {"text": "If only {host} is affected, drain it and run CPU diagnostics.", "tier": "L1"},
+    {"text": "If the job fails everywhere, hold the job and notify its owner (application bug, not hardware).", "tier": "L1"}
+   ],
+   "benefit": "Separates a faulty node from a faulty application before more jobs are lost.",
+   "risk": "Holding a job delays its owner.",
+   "reversibility": "Reversible (release the job / undrain the node).",
+   "skill": "HPC system administrator + application support",
+   "safer_alternative": "Requeue the job on a different rack and watch whether the interrupts follow the job or stay with the node.",
+   "verify": "No further machine-check events from {host}; the requeued job completes.",
+   "applies_to": "both"
+  },
+  {
+   "id": "bgl_ciod_io",
+   "datasets": ["BGL"],
+   "match": "ciod|ciostream|message prefix|socket",
+   "title": "I/O-node communication failures (ciod)",
+   "problem": "Compute nodes lost their connection to the I/O node daemon; jobs on the affected partition stop doing I/O and fail.",
+   "steps": [
+    {"text": "Identify the I/O nodes serving {racks} and check that their ciod daemon and network links are up.", "tier": "L0"},
+    {"text": "Check the file-system / network path behind the I/O node for errors at the same time.", "tier": "L0"},
+    {"text": "Restart ciod on the affected I/O node after its running jobs are checkpointed or finished.", "tier": "L1"},
+    {"text": "If it repeats, move the partition to a different I/O node and open a hardware ticket for the link.", "tier": "L2"}
+   ],
+   "benefit": "Restores I/O for every job in the partition at once.",
+   "risk": "A ciod restart kills jobs still attached to that I/O node.",
+   "reversibility": "Restart is reversible; repartitioning needs a maintenance window.",
+   "skill": "HPC system administrator",
+   "safer_alternative": "Stop new job launches on the partition until the I/O path is confirmed healthy.",
+   "verify": "No new ciod socket errors for the partition; a test job completes its I/O.",
+   "applies_to": "both"
+  },
+  {
+   "id": "bgl_node_card_service",
+   "datasets": ["BGL"],
+   "match": "node card|service card|endserviceaction|ido chip|assembly information|ciodb|service action",
+   "title": "Node-card service action / degraded node card",
+   "problem": "A service action is running on a node card, or the card is reported not fully functional; failures on that midplane often follow within the hour.",
+   "steps": [
+    {"text": "Check the service-action log for {racks}: which card, who started it, expected end time.", "tier": "L0"},
+    {"text": "Keep new jobs off the midplane in {racks} until the service action has finished and the card reports healthy.", "tier": "L1"},
+    {"text": "After the action, run the node-card health check before returning the midplane to the scheduler.", "tier": "L1"}
+   ],
+   "benefit": "Avoids starting jobs on hardware that is being serviced or is only partly working.",
+   "risk": "The midplane is unavailable for the duration of the service action.",
+   "reversibility": "Fully reversible.",
+   "skill": "HPC operator",
+   "safer_alternative": "Allow only short test jobs on the midplane until the health check passes.",
+   "verify": "Card reports fully functional; no failures on the midplane in the next hour.",
+   "applies_to": "both"
+  },
+  {
+   "id": "bgl_panic",
+   "datasets": ["BGL"],
+   "match": "rts panic|kernel panic|\\bpanic\\b|stopping execution|kernel terminated",
+   "title": "Compute-node kernel panic",
+   "problem": "The node's runtime stopped execution; the job on it is lost.",
+   "steps": [
+    {"text": "Save the panic message and the preceding 50 RAS lines for {host}.", "tier": "L0"},
+    {"text": "Requeue the lost job from its last checkpoint on a different midplane.", "tier": "L1"},
+    {"text": "Drain {host} and run diagnostics; look for the hardware errors that preceded the panic in the evidence.", "tier": "L1"}
+   ],
+   "benefit": "Gets the user's work running again and isolates the failing node.",
+   "risk": "Requeue repeats work done since the last checkpoint.",
+   "reversibility": "Reversible.",
+   "skill": "HPC system administrator",
+   "safer_alternative": "Requeue only; keep the node in service with a watch on its error rate.",
+   "verify": "Requeued job completes; no new panic from {host}.",
+   "applies_to": "reactive"
+  },
+  {
+   "id": "bgl_torus_network",
+   "datasets": ["BGL"],
+   "match": "torus|tree receiver|re-synch|link.*(error|fail)|retransmi",
+   "title": "Torus / tree network errors",
+   "problem": "The interconnect between nodes reports receiver re-synchronisation or link errors; communication-heavy jobs slow down or fail.",
+   "steps": [
+    {"text": "Map the reporting nodes on {racks} to their network links and see whether errors cluster on one link or cable.", "tier": "L0"},
+    {"text": "Route new jobs away from the affected midplane.", "tier": "L1"},
+    {"text": "Reseat or replace the cable / link card the errors point to.", "tier": "L2"}
+   ],
+   "benefit": "Stops slow or failing MPI jobs caused by one bad link.",
+   "risk": "Cable work needs the midplane powered down.",
+   "reversibility": "Routing change is reversible; hardware work is not.",
+   "skill": "HPC network administrator",
+   "safer_alternative": "Run a link diagnostic first; act only if one link stands out.",
+   "verify": "Link error counters stop increasing.",
+   "applies_to": "both"
+  },
+  {
+   "id": "rack_spread",
+   "datasets": [],
+   "match": "errors on rack",
+   "title": "Errors spreading across racks (shared infrastructure)",
+   "problem": "Errors start on one rack and appear on others within minutes, which points at something they share (power, cooling, network, I/O) rather than one node.",
+   "steps": [
+    {"text": "List what {racks} share: power distribution, cooling loop, network switch, I/O node / file system.", "tier": "L0"},
+    {"text": "Check facility and switch alarms for the same minutes as the first rack's errors.", "tier": "L0"},
+    {"text": "Pause new job launches on the racks the errors spread to until the shared component is cleared.", "tier": "L1"}
+   ],
+   "benefit": "Finds a shared root cause instead of chasing node-by-node symptoms.",
+   "risk": "Pausing launches reduces throughput on several racks.",
+   "reversibility": "Fully reversible.",
+   "skill": "Operations lead + facilities",
+   "safer_alternative": "Pause only the rack where errors appeared second and watch whether the spread stops.",
+   "verify": "Errors stop appearing on additional racks.",
+   "applies_to": "both"
+  },
+  {
+   "id": "hdfs_write_pipeline",
+   "datasets": ["HDFS"],
+   "match": "writeblock|receiveblock|packetresponder|receiving block|could not read from stream|connection reset|addstoredblock: blockmap updated",
+   "title": "HDFS write pipeline failure (block not fully stored)",
+   "problem": "A DataNode in the write pipeline hit an I/O exception, so the block was not stored on every replica (fewer 'stored' confirmations than 'received').",
+   "steps": [
+    {"text": "Run `hdfs fsck <file path> -files -blocks -locations` for the affected block to see how many replicas exist.", "tier": "L0"},
+    {"text": "Check the DataNode in the evidence for disk or network errors at that time (`dmesg`, disk SMART, NIC counters).", "tier": "L0"},
+    {"text": "Let the NameNode re-replicate; if the DataNode keeps failing, decommission it (`hdfs dfsadmin -refreshNodes` with it in the exclude file).", "tier": "L1"}
+   ],
+   "benefit": "Restores the replication factor before a second failure can lose the block.",
+   "risk": "Decommissioning moves data and adds cluster load.",
+   "reversibility": "Decommission is reversible (remove from exclude file, refresh).",
+   "skill": "Hadoop administrator",
+   "safer_alternative": "Only monitor `hdfs fsck` for under-replicated blocks until the DataNode shows a second failure.",
+   "verify": "`hdfs fsck` reports the block healthy with the full replica count.",
+   "applies_to": "both"
+  },
+  {
+   "id": "hdfs_block_delete",
+   "datasets": ["HDFS"],
+   "match": "deleting block|delete block|trying to delete",
+   "title": "HDFS block deletion errors",
+   "problem": "A DataNode failed to delete a block the NameNode invalidated; stale replicas waste space and confuse block reports.",
+   "steps": [
+    {"text": "Check the DataNode's data directory permissions and disk health for the path in the evidence.", "tier": "L0"},
+    {"text": "Trigger a fresh block report from that DataNode (restart of the DataNode process during low load).", "tier": "L1"}
+   ],
+   "benefit": "Keeps NameNode block maps consistent with what is on disk.",
+   "risk": "A DataNode restart briefly reduces available replicas.",
+   "reversibility": "Reversible.",
+   "skill": "Hadoop administrator",
+   "safer_alternative": "Wait for the next periodic block report and check whether the error repeats.",
+   "verify": "No new delete errors; block report counts match.",
+   "applies_to": "reactive"
+  },
+  {
+   "id": "hdfs_serving",
+   "datasets": ["HDFS"],
+   "match": "exception while serving|got exception|served block",
+   "title": "HDFS DataNode read / serve errors",
+   "problem": "A DataNode failed while serving a block to a client; reads retry on other replicas but the node may be degrading.",
+   "steps": [
+    {"text": "Count serve exceptions per DataNode in the last hour and compare with other nodes.", "tier": "L0"},
+    {"text": "Check the DataNode's disk and network for errors at the same time.", "tier": "L0"},
+    {"text": "If one DataNode dominates, decommission it so clients read from healthy replicas.", "tier": "L1"}
+   ],
+   "benefit": "Avoids slow reads and retries from a degrading node.",
+   "risk": "Decommission adds re-replication load.",
+   "reversibility": "Reversible.",
+   "skill": "Hadoop administrator",
+   "safer_alternative": "Lower the node's priority / mark it stale and keep watching.",
+   "verify": "Serve exceptions stop; client read latency back to normal.",
+   "applies_to": "both"
+  },
+  {
+   "id": "hdfs_replication",
+   "datasets": ["HDFS"],
+   "match": "replicate|redundant addstoredblock|under.?replicated|starting thread to transfer",
+   "title": "HDFS replication inconsistency",
+   "problem": "The NameNode is re-replicating or sees redundant replicas, a sign that a recent write or DataNode failure left blocks with the wrong replica count.",
+   "steps": [
+    {"text": "Run `hdfs fsck / -list-corruptfileblocks` and `hdfs dfsadmin -report` to see under-replicated and dead nodes.", "tier": "L0"},
+    {"text": "Make sure re-replication can proceed: enough live DataNodes and free space.", "tier": "L1"}
+   ],
+   "benefit": "Confirms data is safe again after a failure.",
+   "risk": "Low.",
+   "reversibility": "Read-only checks.",
+   "skill": "Hadoop administrator",
+   "safer_alternative": "Read-only checks only.",
+   "verify": "Under-replicated block count returns to zero.",
+   "applies_to": "both"
+  },
+  {"id": "gen_memory", "tags": ["memory"], "title": "Memory errors", "problem": "Memory-related errors are above their usual rate.",
+   "steps": [{"text": "Check memory error counters and free memory on {hosts}.", "tier": "L0"}, {"text": "Move work off the host with the highest error rate.", "tier": "L1"}],
+   "benefit": "Avoids crashes from failing or exhausted memory.", "risk": "Reduced capacity.", "reversibility": "Reversible.", "skill": "System administrator",
+   "safer_alternative": "Monitor only.", "verify": "Error rate back to baseline.", "applies_to": "both"},
+  {"id": "gen_disk", "tags": ["disk"], "title": "Disk / storage errors", "problem": "Storage errors are above their usual rate.",
+   "steps": [{"text": "Check disk health (SMART), free space and I/O errors on {hosts}.", "tier": "L0"}, {"text": "Move writes away from the failing disk or host.", "tier": "L1"}],
+   "benefit": "Prevents data loss.", "risk": "Reduced storage capacity.", "reversibility": "Reversible.", "skill": "System administrator",
+   "safer_alternative": "Back up the affected data first, then act.", "verify": "No new I/O errors.", "applies_to": "both"},
+  {"id": "gen_network", "tags": ["network"], "title": "Network errors", "problem": "Connection or timeout errors are above their usual rate.",
+   "steps": [{"text": "Check link status, packet loss and the remote endpoint for {hosts}.", "tier": "L0"}, {"text": "Fail traffic over to a healthy path or replica.", "tier": "L1"}],
+   "benefit": "Restores connectivity.", "risk": "Failover can shift load.", "reversibility": "Reversible.", "skill": "Network administrator",
+   "safer_alternative": "Increase retries / timeouts temporarily.", "verify": "Error rate back to baseline.", "applies_to": "both"},
+  {"id": "gen_power", "tags": ["power"], "title": "Power events", "problem": "Power-related events were logged.",
+   "steps": [{"text": "Check power supply and facility alarms for {racks}.", "tier": "L0"}, {"text": "Checkpoint jobs on the affected racks.", "tier": "L1"}],
+   "benefit": "Protects running work from power loss.", "risk": "Checkpoint overhead.", "reversibility": "Reversible.", "skill": "Facilities + operator",
+   "safer_alternative": "Monitor only.", "verify": "No new power events.", "applies_to": "both"},
+  {"id": "gen_thermal", "tags": ["thermal"], "title": "Thermal events", "problem": "Temperature or fan events were logged.",
+   "steps": [{"text": "Check inlet temperature and fan status for {racks}.", "tier": "L0"}, {"text": "Reduce load on the hottest nodes.", "tier": "L1"}],
+   "benefit": "Avoids thermal shutdown.", "risk": "Reduced throughput.", "reversibility": "Reversible.", "skill": "Facilities + operator",
+   "safer_alternative": "Monitor only.", "verify": "Temperatures back in range.", "applies_to": "both"},
+  {"id": "gen_kernel", "tags": ["kernel"], "title": "Kernel / CPU errors", "problem": "Kernel or CPU exceptions are above their usual rate.",
+   "steps": [{"text": "Collect the kernel messages around the first error on {hosts}.", "tier": "L0"}, {"text": "Drain the host if errors repeat.", "tier": "L1"}],
+   "benefit": "Isolates a faulty host.", "risk": "Reduced capacity.", "reversibility": "Reversible.", "skill": "System administrator",
+   "safer_alternative": "Monitor only.", "verify": "No repeat errors.", "applies_to": "both"},
+  {"id": "gen_auth", "tags": ["auth"], "title": "Authentication failures", "problem": "Login or authentication failures are above their usual rate.",
+   "steps": [{"text": "List source addresses and accounts behind the failures on {hosts}.", "tier": "L0"}, {"text": "Block sources that look like brute force.", "tier": "L1"}],
+   "benefit": "Stops unauthorised access attempts.", "risk": "May block a legitimate user.", "reversibility": "Reversible (unblock).", "skill": "Security administrator",
+   "safer_alternative": "Rate-limit instead of block.", "verify": "Failure rate back to baseline.", "applies_to": "both"},
+  {"id": "gen_app", "tags": ["app", "hardware"], "title": "Unusual application errors", "problem": "Error patterns that are rare for this system appeared.",
+   "steps": [{"text": "Read the evidence lines and the surrounding 50 lines on {hosts}.", "tier": "L0"}, {"text": "Ask the owning team whether a change or job matches the time of the first error.", "tier": "L0"}],
+   "benefit": "Quickly finds whether a recent change caused it.", "risk": "None.", "reversibility": "Read-only.", "skill": "On-call engineer",
+   "safer_alternative": "Read-only.", "verify": "Cause identified.", "applies_to": "both"}
+ ]
+}

@@ -188,6 +188,11 @@ def eta_for(p, edges, med):
 
 
 # ---------------- agent ----------------
+def _drv(pairs):
+    """[(text, template key or None)] -> {"drivers": texts, "driver_tids": template keys}."""
+    return {"drivers": [t for t, _ in pairs], "driver_tids": [k for _, k in pairs if k]}
+
+
 FRIENDLY = {"log_lines": "log volume", "log_err": "errors in this minute", "err_ratio": "share of error lines",
             "gap_min": "silence before this minute", "err_5min": "errors in the last 5 min",
             "err_15min": "errors in the last 15 min", "err_60min": "errors in the last hour",
@@ -224,7 +229,12 @@ class PredictorAgent(Agent):
         for i in np.argsort(-contrib)[:k]:
             if contrib[i] <= 0:
                 break
-            out.append(self.name_of(names[i], source, catalogue, trained))
+            f = names[i]
+            key = None
+            if f.startswith("E") and f not in FRIENDLY:
+                raw = f[1:-4] if f.endswith("_15m") else f[1:]
+                key = f"{source}:{raw}" if trained else raw
+            out.append((self.name_of(f, source, catalogue, trained), key))
         return out
 
     # ----- fitting on the log itself (no bundle) -----
@@ -309,7 +319,7 @@ class PredictorAgent(Agent):
 
         def why(i):
             if b is None:
-                return ["error rate above its 6-h baseline"] if X["err_z"].iat[i] > 3 else []
+                return [("error rate above its 6-h baseline", None)] if X["err_z"].iat[i] > 3 else []
             return self.drivers(b["model"], Xn[i], names, source, catalogue, trained)
 
         H = pd.Timedelta(self.horizon)
@@ -324,7 +334,8 @@ class PredictorAgent(Agent):
                                      "lead_min": round((s - st.index[i]).total_seconds() / 60, 1),
                                      "prob": round(float(prob[before].max()), 3),
                                      "confident": bool(prob[before].max() >= ((b or {}).get("threshold_high") or 1.1)),
-                                     "eta_min": None if np.isnan(eta[i]) else float(eta[i]), "drivers": why(i)}
+                                     "eta_min": None if np.isnan(eta[i]) else float(eta[i]),
+                                     **_drv(why(i))}
             else:
                 inc["prediction"] = {"warned": False, "lead_min": 0.0,
                                      "prob": round(float(prob[max(0, np.searchsorted(st.index, s) - 1)]), 3)}
@@ -334,7 +345,7 @@ class PredictorAgent(Agent):
         level = "ONGOING" if ongoing[i] else "HIGH" if warn[i] and p >= hi else "MEDIUM" if warn[i] else "LOW"
         state["risk"] = {"at": str(st.index[i]), "level": level, "prob": round(p, 3), "threshold": round(thr, 3),
                          "horizon_min": H.total_seconds() / 60, "eta_min": None if np.isnan(eta[i]) else float(eta[i]),
-                         "drivers": why(i) if warn[i] or ongoing[i] else [], "kind": kind, "source": source,
+                         **_drv(why(i) if warn[i] or ongoing[i] else []), "kind": kind, "source": source,
                          "path": self.path_ahead(state.get("causal_graph"), df, st, i, trained, source),
                          "warnings": int(warn.sum()), "windows": len(st)}
         state["predictor"] = {"kind": kind, "threshold": thr, "window": self.window, "horizon": self.horizon,

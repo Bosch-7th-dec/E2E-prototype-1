@@ -1,4 +1,4 @@
-"""Given a log -> Parser (Drain3) -> Detector -> Correlator -> Predictor agents -> report.
+"""Given a log -> Parser (Drain3) -> Detector -> Correlator -> Predictor -> Recommender agents -> report.
 
     python -m logpulse.run_pipeline --input Dataset/BGL.zip --max-lines 1000000
     python -m logpulse.run_pipeline --input Dataset/HDFS_v1.zip --mode session --max-lines 2000000
@@ -20,6 +20,7 @@ from .agents.correlator_agent import CorrelatorAgent, graph_summary
 from .agents.detector_agent import DetectorAgent
 from .agents.parser_agent import ParserAgent
 from .agents.predictor_agent import PredictorAgent
+from .agents.recommender_agent import RecommenderAgent
 from .eval.metrics import lead_and_false_alarms, score_table
 from .loaders import iter_events
 
@@ -55,9 +56,12 @@ def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window
     t4 = time.time()
     if predict:
         state = PredictorAgent(model=predictor).run(state)
+    t5a = time.time()
+    state = RecommenderAgent().run(state)
     t5 = time.time()
     state["timing"] = {"load_s": round(t1 - t0, 1), "parse_s": round(t2 - t1, 1), "detect_s": round(t3 - t2, 1),
-                       "correlate_s": round(t4 - t3, 1), "predict_s": round(t5 - t4, 1),
+                       "correlate_s": round(t4 - t3, 1), "predict_s": round(t5a - t4, 1),
+                       "recommend_s": round(t5 - t5a, 1),
                        "lines_per_s": round(len(events) / max(t5 - t0, 1e-9))}
     if verbose:
         report(state)
@@ -78,6 +82,8 @@ def report(state, n_incidents=8):
             print(f"  driven by: {'; '.join(r['drivers'])}")
         for e in r.get("path", []):
             print(f"  may follow: {e['from'][:50]} -> {e['to'][:50]} ({e['label']}, {e['lift']}x)")
+        for c in state.get("preventive_actions", []):
+            print(f"  PREVENT: {c['title']}  -> {c['steps'][0]['text'][:110]}  [{c['steps'][0]['tier']}]")
     print("\nTop patterns (Parser agent):")
     for c in sorted(cat.values(), key=lambda c: -c["count"])[:8]:
         print(f"  {c['count']:9,d}  [{c['tag']:7}] {c['worst_level']:5}  {c['template'][:90]}")
@@ -93,6 +99,14 @@ def report(state, n_incidents=8):
         print(f"    why: {i['reason']['text']}")
         if i.get("causal"):
             print(f"    cause: {i['causal']['text'][:240]}")
+        for c in i.get("actions", [])[:2]:
+            rp = c.get("rpn")
+            print(f"    action [{c['confidence']}]: {c['title']}  (RPN {rp} = S{c.get('s')} x O{c.get('o')} x D{c.get('d')}; "
+                  f"{c['matched_on'][:60]})")
+            if c.get("escalate"):
+                print(f"      ESCALATE: {c['escalate']['why']}")
+            for st_ in c["steps"][:2]:
+                print(f"      [{st_['tier']}] {st_['text'][:120]}")
         pr = i.get("prediction")
         if pr and pr.get("warned"):
             print(f"    predicted: {pr['lead_min']:.0f} min ahead (p={pr['prob']:.0%}"
@@ -101,6 +115,10 @@ def report(state, n_incidents=8):
             print("    predicted: no (sudden onset)" if "note" not in pr else f"    predicted: {pr['note']}")
         for e in i["reason"]["evidence"][:3]:
             print(f"    > {e['line'][:140]}")
+    if state.get("action_summary"):
+        print("\nRecommender (fleet view):")
+        for a in state["action_summary"][:6]:
+            print(f"  {a['incidents']:4d} incidents  max RPN {a['max_rpn']:4d}  {a['title'][:55]:55s}  racks {','.join(a['racks'][:4])}")
     G = state.get("causal_graph")
     if G is not None and G.number_of_edges():
         lab = Counter(d["label"] for _, _, d in G.edges(data=True))
