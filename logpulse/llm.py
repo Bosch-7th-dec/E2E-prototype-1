@@ -1,7 +1,7 @@
 """Structured-output LLM client for the Advisor. Local Ollama by default (nothing leaves the machine).
 
     LLM_PROVIDER=ollama | openai        (.env in the repo root, see .env.example)
-    OLLAMA_MODEL=qwen2.5:3b             OLLAMA_HOST=http://127.0.0.1:11434
+    OLLAMA_MODEL=llama3.2:3b            OLLAMA_HOST=http://127.0.0.1:11434
     API_BASE_URL / API_KEY / API_MODEL  any OpenAI-compatible endpoint
 
 chat_json() returns the raw JSON text; the caller validates it (pydantic) and decides on retries / fallback.
@@ -17,7 +17,7 @@ try:
 except ImportError:
     pass
 
-DEFAULT_MODEL = "qwen2.5:3b"
+DEFAULT_MODEL = "llama3.2:3b"  # won the bake-off (eval/advisor_bench.py) over qwen2.5:3b
 
 
 class LLMUnavailable(RuntimeError):

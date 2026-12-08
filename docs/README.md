@@ -19,7 +19,7 @@ Every agent is `run(state) -> state` (`logpulse/agents/base.py`), so they chain 
 | Correlator (`correlator_agent.py`) | Lagged-lift graph between patterns and racks (30 s windows) with burst control and confounder pruning. **Multi-hypothesis root-cause tree** per incident: candidate causes ranked by evidence share; HDFS trees end in the missing lifecycle step. | `rca` tree, `causal` best chain |
 | Predictor (`predictor_agent.py`) | XGBoost on 1-min windows (error trend, novelty, precursor patterns): P(failure starts within 30 min), ETA, drivers. Trained offline (`train_predictor.py`) or on the log itself. | `prediction` (lead time, drivers), current `risk` |
 | Recommender (`recommender_agent.py` + `playbooks/playbook.json`) | Matches the root cause, causal path and symptoms against a validated playbook. Steps are tiered L0 observe / L1 reversible / L2 needs approval. Cards are ranked by FMEA RPN = severity × occurrence × detection. Repeat offenders escalate to L2. Preventive cards cover the current risk. | `actions`, fleet view |
-| Advisor (`advisor_agent.py`) | Local LLM (Ollama, default `qwen2.5:3b`, JSON-schema output) explains what happened / why / what next and picks cards **by id only**. A deterministic check drops any statement without a valid citation or with hosts, numbers or quotes not in the evidence. A template fallback covers a missing, slow or invalid model. Input is redacted (IPs, users, emails). | `advice`, `/logpulse/ask` |
+| Advisor (`advisor_agent.py`) | Local LLM (Ollama, default `llama3.2:3b`, chosen by the bake-off below; JSON-schema output) explains what happened / why / what next and picks cards **by id only**. A deterministic check drops any statement without a valid citation or with hosts, numbers or quotes not in the evidence. A template fallback covers a missing, slow or invalid model. Input is redacted (IPs, users, emails). | `advice`, `/logpulse/ask` |
 
 ## Results (time-ordered splits; settings chosen on validation; test scored once)
 
@@ -80,7 +80,7 @@ Bake-off (`eval.advisor_bench`, top 4 BGL + 4 HDFS incidents, no cache):
 
 | Model | Explained by the LLM (rest: template) | Statements kept by the evidence check | Median latency (RTX 3070 Ti) |
 |---|---|---|---|
-| llama3.2:3b | 8 / 8 | 76% (26 / 34) | 19 s |
+| llama3.2:3b (default) | 8 / 8 | 76% (26 / 34) | 19 s |
 | qwen2.5:3b | 4 / 8 | 53% (20 / 38) | 31 s* |
 
 \*Qwen's run shared the GPU with a test run, so its latency is inflated; the quality columns are not affected. Every dropped statement lacked a valid citation (Qwen also returned one invalid JSON). No invented host or number got through the check. Pick the model with `OLLAMA_MODEL` or `--llm-model`. The repeated demo questions come from the answer cache, so they're instant.
@@ -100,7 +100,7 @@ python -m logpulse.run_pipeline --input Dataset/HDFS_v1.zip --mode session --max
 python -m logpulse.run_pipeline --input Dataset/BGL.zip --format BGL --skip-lines 3770000 \
        --predictor models/BGL_predictor.joblib            # (+ --model models/BGL_detector.joblib for supervised)
 
-# LLM advisor (local): ollama pull qwen2.5:3b
+# LLM advisor (local): ollama pull llama3.2:3b
 python -m logpulse.run_pipeline --input demo_logs/BGL_sample.log --advise --ask "what will fail next?"
 
 # API for the dashboard (Longpulse_frontend calls http://127.0.0.1:8000)
@@ -118,7 +118,7 @@ python -m logpulse.watchdogs.supervisor --replay Dataset/SSH.tar.gz --detect   #
 python -m pytest tests                                   # 21 tests
 ```
 
-LLM settings (optional `.env` in the repo root): `LLM_PROVIDER=ollama` (default) with `OLLAMA_MODEL=qwen2.5:3b`, or `LLM_PROVIDER=openai` with `API_BASE_URL`, `API_KEY` and `API_MODEL` for any OpenAI-compatible endpoint. With no model, the Advisor uses its template text, so the pipeline never needs an LLM.
+LLM settings (optional `.env` in the repo root): `LLM_PROVIDER=ollama` (default) with `OLLAMA_MODEL=llama3.2:3b` (default), or `LLM_PROVIDER=openai` with `API_BASE_URL`, `API_KEY` and `API_MODEL` for any OpenAI-compatible endpoint. With no model, the Advisor uses its template text, so the pipeline never needs an LLM.
 
 ## Layout
 
