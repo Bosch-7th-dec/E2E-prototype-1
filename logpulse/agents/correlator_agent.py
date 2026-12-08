@@ -336,8 +336,9 @@ class CorrelatorAgent(Agent):
             return s
         # one root candidate per pattern: branches reaching the same root add up (kept: its strongest branch)
         agg = {}
+        explained = {x["node"] for x in tree if x["id"] in has_kid}  # a cause explained by something earlier
         for x in tree:
-            if x["id"] in has_kid or x["depth"] == 0:
+            if x["id"] in has_kid or x["depth"] == 0 or x["node"] in explained:
                 continue
             s_ = score(x)
             a = agg.setdefault(x["node"], [0.0, x, -1.0])
