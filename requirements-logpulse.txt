@@ -8,3 +8,7 @@ joblib
 python-dateutil
 psutil
 pywin32; sys_platform == "win32"
+networkx
+ollama
+pydantic>=2
+python-dotenv

@@ -14,6 +14,18 @@ import pandas as pd
 from .agents.correlator_agent import rack_of
 
 ROLE_ORDER = {"root": 0, "path": 1, "precursor": 2, "invariant": 3, "symptom": 4}
+_PRETTY = [(re.compile(r"\.{4,}"), " "),  # BGL pads messages with dots: drop the padding first
+           (re.compile(r"<\*>"), "..."), (re.compile(r"<NUM>"), "N"), (re.compile(r"<HEX>"), "0x..."),
+           (re.compile(r"<IP>"), "IP"), (re.compile(r"<BLK>"), "blk"), (re.compile(r"<PATH>"), "path"),
+           (re.compile(r"(?:\.\.\.\s*){2,}"), "... ")]
+
+
+def pretty(template):
+    """Drain3 template -> readable text ("data <*> plb <*>" -> "data ... plb ...")."""
+    s = template or ""
+    for rx, rep in _PRETTY:
+        s = rx.sub(rep, s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def _ts(events, row):
@@ -110,12 +122,12 @@ def facts(inc, state=None):
         "incident": inc.get("id"), "source": inc.get("source"), "severity": inc.get("severity"),
         "start": str(start), "end": str(end), "duration_min": round((end - start).total_seconds() / 60, 1),
         "signals": inc.get("signals", []), "hosts": hosts[:6], "racks": racks[:6],
-        "symptom": pats[0]["template"][:120] if pats else reason.get("text", "")[:120],
+        "symptom": pretty(pats[0]["template"])[:120] if pats else pretty(reason.get("text", ""))[:120],
         "symptom_evidence": ids_for(pack, roles={"symptom"})[:3],
-        "detector_reason": reason.get("text", "")[:300],
-        "root_cause": None if causal.get("fallback") else causal.get("root_label"),
+        "detector_reason": pretty(reason.get("text", ""))[:300],
+        "root_cause": None if causal.get("fallback") else pretty(causal.get("root_label")),
         "root_tag": causal.get("root_tag"),
-        "cause_path": [s["label"][:80] for s in causal.get("path", [])],
+        "cause_path": [pretty(s["label"])[:80] for s in causal.get("path", [])],
         "cause_confidence": ("none (detector reason only)" if causal.get("fallback") or not causal
                              else "hypothesis" if causal.get("text", "").startswith("hypothesis") else "likely"),
         "cause_evidence": ids_for(pack, roles={"root", "path", "invariant"}),

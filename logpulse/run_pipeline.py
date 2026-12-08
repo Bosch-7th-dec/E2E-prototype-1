@@ -1,4 +1,4 @@
-"""Given a log -> Parser (Drain3) -> Detector -> Correlator -> Predictor -> Recommender agents -> report.
+"""Given a log -> Parser (Drain3) -> Detector -> Correlator -> Predictor -> Recommender -> Advisor agents -> report.
 
     python -m logpulse.run_pipeline --input Dataset/BGL.zip --max-lines 1000000
     python -m logpulse.run_pipeline --input Dataset/HDFS_v1.zip --mode session --max-lines 2000000
@@ -16,6 +16,7 @@ from collections import Counter
 
 import pandas as pd
 
+from .agents.advisor_agent import AdvisorAgent
 from .agents.correlator_agent import CorrelatorAgent, graph_summary
 from .agents.detector_agent import DetectorAgent
 from .agents.parser_agent import ParserAgent
@@ -27,7 +28,7 @@ from .loaders import iter_events
 
 def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window="5min", train_frac=0.4,
         clean_train=False, year=None, verbose=True, model=None, skip_lines=0, state_dir="state/run",
-        correlate=True, predictor=None, predict=True):
+        correlate=True, predictor=None, predict=True, advise=False, llm_model=None, advise_top=5):
     t0 = time.time()
     stats = {}
     it = iter_events(input_path, fmt, source, None, year, stats=stats)
@@ -58,10 +59,13 @@ def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window
         state = PredictorAgent(model=predictor).run(state)
     t5a = time.time()
     state = RecommenderAgent().run(state)
+    t5b = time.time()
+    if advise:
+        state = AdvisorAgent(top_k=advise_top, model=llm_model).run(state)
     t5 = time.time()
     state["timing"] = {"load_s": round(t1 - t0, 1), "parse_s": round(t2 - t1, 1), "detect_s": round(t3 - t2, 1),
                        "correlate_s": round(t4 - t3, 1), "predict_s": round(t5a - t4, 1),
-                       "recommend_s": round(t5 - t5a, 1),
+                       "recommend_s": round(t5b - t5a, 1), "advise_s": round(t5 - t5b, 1),
                        "lines_per_s": round(len(events) / max(t5 - t0, 1e-9))}
     if verbose:
         report(state)
@@ -115,6 +119,12 @@ def report(state, n_incidents=8):
             print("    predicted: no (sudden onset)" if "note" not in pr else f"    predicted: {pr['note']}")
         for e in i["reason"]["evidence"][:3]:
             print(f"    > {e['line'][:140]}")
+    adv = [i for i in inc if i.get("advice")]
+    if adv:
+        a = state.get("advisor", {})
+        print(f"\nAdvisor ({a.get('model')}; {a.get('llm', 0)}/{a.get('explained', 0)} from the LLM, status: {a.get('status')}):")
+        for i in adv:
+            print_advice(i)
     if state.get("action_summary"):
         print("\nRecommender (fleet view):")
         for a in state["action_summary"][:6]:
@@ -132,6 +142,41 @@ def report(state, n_incidents=8):
         print(score_table(w).to_string())
         if state.get("mode", "time") == "time" and "trend_flag" in w:
             print("\nLead time / false alarms:", lead_and_false_alarms(w, inc))
+
+
+def print_advice(i):
+    a = i["advice"]
+    pack = {p["id"]: p for p in i.get("evidence_pack", [])}
+    src = a["source"] + (f", {a.get('latency_s')}s" if a.get("latency_s") else "") + \
+        (f"; fallback because: {a['why_template'][:80]}" if a.get("why_template") else "")
+    print(f"\n  {i['id']} [{a.get('confidence')}] {a['headline']}   ({src})")
+    for sec in ("what_happened", "why", "what_next"):
+        for st in a.get(sec, []):
+            print(f"    {sec.replace('_', ' ')}: {st['text']}  {st['cites']}")
+    for p in a.get("recommended", []):
+        print(f"    do: {p['card']}: {p['reason']}")
+    v = a.get("verdict")
+    if v:
+        print(f"    evidence check: kept {v['kept']}, dropped {len(v['dropped'])}"
+              + "".join(f"\n      - dropped ({d['reason']}): {d['text'][:90]}" for d in v["dropped"][:3]))
+    for c in sorted({c for sec in ("what_happened", "why", "what_next") for st in a.get(sec, []) for c in st["cites"]},
+                    key=lambda x: int(x[1:]))[:4]:
+        if c in pack:
+            print(f"      {c}: {pack[c]['line'][:130]}")
+
+
+def print_answer(ans):
+    print(f"\nQ: {ans['question']}   ({ans['source']}{', ' + str(ans.get('latency_s')) + 's' if ans.get('latency_s') else ''})")
+    for st in ans["answer"]:
+        print(f"  - {st['text']}  {st['cites']}")
+    for c in ans.get("cards", []):
+        print(f"  card {c}: {ans['cards_map'].get(c, c) if 'cards_map' in ans else ''}")
+    ev = {p["id"]: p for p in ans["evidence"]}
+    for c in sorted({c for st in ans["answer"] for c in st["cites"]}, key=lambda x: int(x[1:]))[:5]:
+        if c in ev:
+            print(f"    {c} ({ev[c]['incident']}): {ev[c]['line'][:120]}")
+    if ans.get("followups"):
+        print("  follow-ups:", " | ".join(ans["followups"]))
 
 
 def to_json(state, path):
@@ -163,9 +208,16 @@ def main():
     ap.add_argument("--model", help="trained detector bundle (models/<DATASET>_detector.joblib) -> supervised mode")
     ap.add_argument("--skip-lines", type=int, default=0, help="start after this many lines (e.g. score unseen data)")
     ap.add_argument("--predictor", help="trained Predictor bundle (models/<DATASET>_predictor.joblib)")
+    ap.add_argument("--advise", action="store_true", help="Advisor: LLM explanation of the top incidents (Ollama)")
+    ap.add_argument("--ask", action="append", help="question for the Advisor (repeatable)")
+    ap.add_argument("--llm-model", help="override OLLAMA_MODEL, e.g. qwen2.5:3b")
     a = ap.parse_args()
     state = run(a.input, a.format, a.source, a.max_lines, a.mode, a.window, a.train_frac, a.clean_train, a.year,
-                model=a.model, skip_lines=a.skip_lines, predictor=a.predictor)
+                model=a.model, skip_lines=a.skip_lines, predictor=a.predictor, advise=a.advise,
+                llm_model=a.llm_model)
+    for q in a.ask or []:
+        ans = AdvisorAgent(model=a.llm_model).ask(state, q)
+        print_answer(ans)
     if a.json:
         to_json(state, a.json)
         print(f"\nwrote {a.json}")
