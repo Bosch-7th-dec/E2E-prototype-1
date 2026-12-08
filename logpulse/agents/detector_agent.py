@@ -297,6 +297,8 @@ class DetectorAgent(Agent):
             evidence = [int(r) for r in df_win.sort_values("is_err", ascending=False)["row"].to_numpy()[:3]]
         text = "; ".join(parts)
         return {"patterns": patterns, "text": text,
+                "invariants": [{"a": a, "b": b, "ka": ka, "kb": kb, "count_a": ca, "count_b": cb}
+                               for a, b, ka, kb, ca, cb in broken],
                 "evidence": [{"row": r, "line": events[r]["raw"]} for r in evidence]}
 
     # ---------- incidents ----------

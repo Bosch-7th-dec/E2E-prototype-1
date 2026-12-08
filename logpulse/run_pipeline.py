@@ -1,4 +1,4 @@
-"""Given a log -> Parser agent (Drain3) -> Detector agent -> report.
+"""Given a log -> Parser agent (Drain3) -> Detector agent -> Correlator agent -> report.
 
     python -m logpulse.run_pipeline --input Dataset/BGL.zip --max-lines 1000000
     python -m logpulse.run_pipeline --input Dataset/HDFS_v1.zip --mode session --max-lines 2000000
@@ -12,9 +12,11 @@ import json
 import os
 import shutil
 import time
+from collections import Counter
 
 import pandas as pd
 
+from .agents.correlator_agent import CorrelatorAgent, graph_summary
 from .agents.detector_agent import DetectorAgent
 from .agents.parser_agent import ParserAgent
 from .eval.metrics import lead_and_false_alarms, score_table
@@ -22,7 +24,8 @@ from .loaders import iter_events
 
 
 def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window="5min", train_frac=0.4,
-        clean_train=False, year=None, verbose=True, model=None, skip_lines=0, state_dir="state/run"):
+        clean_train=False, year=None, verbose=True, model=None, skip_lines=0, state_dir="state/run",
+        correlate=True):
     t0 = time.time()
     stats = {}
     it = iter_events(input_path, fmt, source, None, year, stats=stats)
@@ -43,9 +46,12 @@ def run(input_path, fmt="auto", source=None, max_lines=None, mode="time", window
     state = DetectorAgent(mode=mode, window=window, train_frac=train_frac, clean_train=clean_train,
                           model=model).run(state)
     t3 = time.time()
-    state["timing"] = {"load_s": round(t1 - t0, 1), "parse_s": round(t2 - t1, 1), "detect_s": round(t3 - t2, 1),
-                       "lines_per_s": round(len(events) / max(t3 - t0, 1e-9))}
     state["format"], state["mode"] = stats.get("format"), (model or {}).get("mode", mode)
+    if correlate:
+        state = CorrelatorAgent().run(state)
+    t4 = time.time()
+    state["timing"] = {"load_s": round(t1 - t0, 1), "parse_s": round(t2 - t1, 1), "detect_s": round(t3 - t2, 1),
+                       "correlate_s": round(t4 - t3, 1), "lines_per_s": round(len(events) / max(t4 - t0, 1e-9))}
     if verbose:
         report(state)
     return state
@@ -68,8 +74,18 @@ def report(state, n_incidents=8):
         print(f"\n  [{i['severity']}] {i['start']} -> {i['end']}  signals={','.join(i['signals'])}  "
               f"first={i['first_signal']['signal'] if i['first_signal'] else '-'}")
         print(f"    why: {i['reason']['text']}")
+        if i.get("causal"):
+            print(f"    cause: {i['causal']['text'][:240]}")
         for e in i["reason"]["evidence"][:3]:
             print(f"    > {e['line'][:140]}")
+    G = state.get("causal_graph")
+    if G is not None and G.number_of_edges():
+        lab = Counter(d["label"] for _, _, d in G.edges(data=True))
+        print(f"\nCorrelator: {G.number_of_nodes()} signals, {G.number_of_edges()} edges ({dict(lab)}); strongest:")
+        for e in graph_summary(G, 10)["edges"]:
+            lag = f"+{e['lag_s']:.0f}s" if e.get("lag_s") is not None else "next"
+            print(f"  {e['lift']:6.1f}x n={e['support']:<5} {lag:>6}  {G.nodes[e['src']]['label'][:50]}  ->  "
+                  f"{G.nodes[e['dst']]['label'][:50]}")
     if "label" in w and w["label"].sum() > 0:
         print("\nEvaluation (test windows only):")
         print(score_table(w).to_string())
